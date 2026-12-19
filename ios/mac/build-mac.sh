@@ -176,7 +176,7 @@ tr -d '\r' < ios/patches/framework/0009-guest-thread-qos.patch | patch -s "$OUT/
 keep "$OUT/handles.c"
 
 # the app: iOS layer, the framework runtime (as the DOOM iOS target), the game's own sources
-APP_SRC=(ios/runtime/cocoa_ios.m ios/runtime/boot_ios.m ios/runtime/display_ios.c ios/runtime/vk_ios.c
+APP_SRC=(ios/runtime/cocoa_ios.m ios/runtime/boot_ios.m ios/runtime/display_ios.c ios/runtime/vk_ios.c ios/runtime/perf_ios.c
   $(printf 'framework/runtime/%s ' teb.c vulkan.c window.c bcrypt.c input.c xaudio2.c pdh.c \
     system.c dinput.c sockets.c wasapi.c fiber.c user32.c native.c spvfix.c xreverb.c winhttp.m gamepad.m gpucapture.m)
   "$OUT/rt.c" "$OUT/steam.c" "$OUT/handles.c" "$OUT/kernel32.c" "$OUT/files.c"
@@ -184,7 +184,7 @@ APP_SRC=(ios/runtime/cocoa_ios.m ios/runtime/boot_ios.m ios/runtime/display_ios.
 APP_CFLAGS=(-O1 -g0 -w -include ios/runtime/ios_compat.h -DRT_RELAX_FP -DkAudioUnitSubType_DefaultOutput=kAudioUnitSubType_RemoteIO
   -Iframework/runtime -Iframework/third_party/vulkan/include)
 say "compile the app"
-HDRS=(framework/runtime/*.h ios/runtime/ios_compat.h)
+HDRS=(framework/runtime/*.h ios/runtime/ios_compat.h ios/runtime/perf_ios.h)
 todo=()
 for s in "${APP_SRC[@]}"; do
   b="$(basename "${s%.*}")"

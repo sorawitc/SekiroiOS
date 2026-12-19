@@ -13,6 +13,7 @@
 #include <stdatomic.h>
 #include <pthread.h>
 #include "cocoa.h"
+#include "perf_ios.h"
 void rt_log(const char *fmt, ...);
 
 enum {
@@ -34,6 +35,7 @@ static UIView *g_controls;
 static UIButton *g_display;
 static _Atomic BOOL g_touch_hidden;
 static void refreshControls(void);
+static void hud_place(void), hud_update(void);
 static int g_vw, g_vh;                          // emulated display mode (0 = native)
 static double g_sens = 1.0;                     // look sensitivity multiplier (SENS button), touch and gyro
 static _Atomic int g_iface_orient;               // UIInterfaceOrientation, kept current from the main thread
@@ -397,7 +399,8 @@ static void attach_mouse(GCMouse *m) {
 // ---------------- on-screen keys ----------------
 // A row of buttons over the game for the keys menus need without a keyboard (Space to continue, Esc, Enter, arrows).
 static UIView *g_overlay;
-static void overlay_front(void) { if (g_controls) [g_root.view bringSubviewToFront:g_controls]; if (g_overlay) [g_root.view bringSubviewToFront:g_overlay]; if (g_display) [g_root.view bringSubviewToFront:g_display]; }
+static UILabel *g_hud;
+static void overlay_front(void) { if (g_controls) [g_root.view bringSubviewToFront:g_controls]; if (g_overlay) [g_root.view bringSubviewToFront:g_overlay]; if (g_display) [g_root.view bringSubviewToFront:g_display]; if (g_hud) [g_root.view bringSubviewToFront:g_hud.superview]; }
 static void send_key(int mac, uint16_t ch, int down) {
     uint64_t hwnd = atomic_load(&g_key_hwnd);
     if (!hwnd) return;
@@ -657,6 +660,7 @@ static void refreshControls(void) {
     }
     controls.hidden = hide;
     g_overlay.hidden = connected;
+    hud_place();
     atomic_store(&g_touch_hidden, hide);
 }
 
@@ -684,7 +688,14 @@ static void installDisplayMenu(void) {
             }];
             speed.state = original ? UIMenuElementStateOff : UIMenuElementStateOn;
             speed.subtitle = @"Restart to apply or restore previous graphics";
-            completion(@[stretch, speed]);
+            BOOL off = [prefs boolForKey:@"hideCounter"];
+            UIAction *counter = [UIAction actionWithTitle:@"Performance counter" image:nil identifier:nil handler:^(UIAction *sender) {
+                [prefs setBool:!off forKey:@"hideCounter"];
+                g_hud.hidden = g_hud.superview.hidden = !off;
+                hud_update();
+            }];
+            counter.state = off ? UIMenuElementStateOff : UIMenuElementStateOn;
+            completion(@[stretch, speed, counter]);
         }]
     ]];
     [g_root.view addSubview:g_display];
@@ -695,6 +706,46 @@ static void installDisplayMenu(void) {
         [g_display.widthAnchor constraintEqualToConstant:44],
         [g_display.heightAnchor constraintEqualToConstant:40]
     ]];
+}
+
+// ---------------- performance counter ----------------
+// Top left, updated every second: frame rate, CPU, GPU, memory and heat. Below the row of keys while that is shown.
+// iOS gives apps no temperature, only four levels (NSProcessInfo.thermalState).
+static UILabel *g_hud;
+static NSLayoutConstraint *g_hud_top;
+static void hud_place(void) { g_hud_top.constant = g_overlay.hidden ? 8 : 52; }
+static void hud_update(void) {
+    struct rt_perf p; rt_perf_sample(&p);   // also while hidden: each sample covers the time since the last one
+    if (g_hud.hidden) return;
+    static NSString *const levels[] = { @"Normal", @"Warm", @"Hot", @"Critical" };
+    NSInteger heat = NSProcessInfo.processInfo.thermalState; if (heat < 0 || heat > 3) heat = 3;
+    NSString *(^pct)(double) = ^(double v) { return v < 0 ? @"--" : [NSString stringWithFormat:@"%.0f%%", fmin(v, 100)]; };
+    NSString *ram = p.limit_gb > 0 ? [NSString stringWithFormat:@"%.1f / %.1f GB", p.ram_gb, p.limit_gb] : [NSString stringWithFormat:@"%.1f GB", p.ram_gb];
+    NSString *head = [NSString stringWithFormat:@"FPS  %.0f   worst %.0f ms\nCPU  %@   main thread %@\nGPU  %@\nRAM  %@\nHEAT ", p.fps, p.worst_ms, pct(p.cpu), pct(p.game), pct(p.gpu), ram];
+    NSMutableAttributedString *t = [[NSMutableAttributedString alloc] initWithString:[head stringByAppendingString:levels[heat]]];
+    if (heat >= 2) [t addAttribute:NSForegroundColorAttributeName value:heat == 3 ? UIColor.systemRedColor : UIColor.systemOrangeColor range:NSMakeRange(head.length, t.length - head.length)];
+    g_hud.attributedText = t;
+}
+static void hud_install(void) {
+    UIView *box = [UIView new];             // padding around the label
+    box.translatesAutoresizingMaskIntoConstraints = NO; box.userInteractionEnabled = NO;
+    g_hud = [UILabel new];
+    g_hud.translatesAutoresizingMaskIntoConstraints = NO;
+    g_hud.numberOfLines = 0; g_hud.textColor = UIColor.whiteColor;
+    g_hud.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightSemibold];
+    box.backgroundColor = [UIColor colorWithWhite:0 alpha:0.5]; box.layer.cornerRadius = 6;
+    [box addSubview:g_hud]; [g_root.view addSubview:box];
+    UILayoutGuide *safe = g_root.view.safeAreaLayoutGuide;
+    g_hud_top = [box.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8];
+    [NSLayoutConstraint activateConstraints:@[
+        g_hud_top, [box.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:8],
+        [g_hud.topAnchor constraintEqualToAnchor:box.topAnchor constant:4], [g_hud.bottomAnchor constraintEqualToAnchor:box.bottomAnchor constant:-4],
+        [g_hud.leadingAnchor constraintEqualToAnchor:box.leadingAnchor constant:7], [g_hud.trailingAnchor constraintEqualToAnchor:box.trailingAnchor constant:-7]]];
+    g_hud.hidden = box.hidden = [NSUserDefaults.standardUserDefaults boolForKey:@"hideCounter"];
+    hud_place(); hud_update();
+    NSTimer *timer = [NSTimer timerWithTimeInterval:1 repeats:YES block:^(NSTimer *x) { hud_update(); }];
+    timer.tolerance = 0.05;
+    [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
 }
 
 // ---------------- gyro aiming ----------------
@@ -760,6 +811,7 @@ void cocoa_ios_start(void) {
     build_controls();
     installDisplayMenu();
     refreshControls();
+    hud_install();
     start_gyro();
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
     if (GCKeyboard.coalescedKeyboard) attach_keyboard(GCKeyboard.coalescedKeyboard);

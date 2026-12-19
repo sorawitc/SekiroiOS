@@ -16,6 +16,7 @@
 #include <unistd.h>
 #include "rt.h"
 #include "cocoa.h"
+#include "perf_ios.h"
 #include "game.h"
 
 void win32_init(int argc, char **argv);
@@ -59,6 +60,7 @@ static void *game_thread(void *arg) {
         gargv = v;
     }
     rt_log("[boot] game folder %s\n", g_dir);
+    rt_perf_game_thread();
     rt_load_image(g_exe);
     if (chdir(g_dir)) { perror(g_dir); return NULL; }
     win32_init(gargc, gargv);
@@ -105,7 +107,7 @@ static void *perf_thread(void *arg) {
         for (mach_msg_type_number_t i = 0; i < n; i++) mach_port_deallocate(mach_task_self(), th[i]);
         vm_deallocate(mach_task_self(), (vm_address_t)th, n * sizeof *th);
         NSProcessInfo *pi = NSProcessInfo.processInfo;
-        o += snprintf(line + o, sizeof line - (size_t)o, " | lowPower=%d thermal=%ld", pi.lowPowerModeEnabled, (long)pi.thermalState);
+        o += snprintf(line + o, sizeof line - (size_t)o, " | gpu=%.0f%% lowPower=%d thermal=%ld", rt_perf_gpu(4.5), pi.lowPowerModeEnabled, (long)pi.thermalState);
         { extern double cocoa_dl_interval_ms; extern int cocoa_dl_count;
           if (cocoa_dl_count) { o += snprintf(line + o, sizeof line - (size_t)o, " displayLink=%.2fms", cocoa_dl_interval_ms / cocoa_dl_count); cocoa_dl_interval_ms = 0; cocoa_dl_count = 0; } }
         rt_log("%s\n", line);

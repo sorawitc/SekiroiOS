@@ -14,6 +14,7 @@
 #include <mach-o/dyld.h>
 #include <pthread.h>
 #include <time.h>
+#include "perf_ios.h"
 void rt_log(const char *fmt, ...);
 
 typedef PFN_vkVoidFunction (*PFN_gipa)(VkInstance instance, const char *name);
@@ -182,6 +183,10 @@ static VkResult VKAPI_CALL create_compute(VkDevice d, VkPipelineCache pc, uint32
     return r;
 }
 
+// Frames for the performance counter (perf_ios.c).
+static PFN_vkQueuePresentKHR real_present;
+static VkResult VKAPI_CALL queue_present(VkQueue q, const VkPresentInfoKHR *pi) { rt_perf_present(); return real_present(q, pi); }
+
 __attribute__((visibility("default"), used))
 PFN_vkVoidFunction vkGetInstanceProcAddr(VkInstance instance, const char *name) {
     if (!name) return NULL;
@@ -215,6 +220,7 @@ PFN_vkVoidFunction vkGetInstanceProcAddr(VkInstance instance, const char *name) 
         real_props2 = (PFN_vkGetPhysicalDeviceProperties2)f; return (PFN_vkVoidFunction)props2;
     }
     if (!strcmp(name, "vkCreateGraphicsPipelines")) { real_create_gfx = (PFN_vkCreateGraphicsPipelines)f; return (PFN_vkVoidFunction)create_gfx; }
+    if (!strcmp(name, "vkQueuePresentKHR")) { real_present = (PFN_vkQueuePresentKHR)f; return (PFN_vkVoidFunction)queue_present; }
     if (!strcmp(name, "vkCreateComputePipelines")) { real_create_compute = (PFN_vkCreateComputePipelines)f; return (PFN_vkVoidFunction)create_compute; }
     return f;
 }
