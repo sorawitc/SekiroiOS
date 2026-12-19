@@ -11,8 +11,7 @@ targets:
     type: application
     platform: iOS
     sources:
-      - path: Assets.xcassets   # your own app icon, if you want one
-        optional: true
+      # - path: Assets.xcassets   # your own app icon: uncomment this and ASSETCATALOG_COMPILER_APPICON_NAME below
       - path: ../runtime
       - path: ../../src
       - path: ../../framework/runtime
@@ -41,7 +40,7 @@ targets:
         MARKETING_VERSION: "1.0"
         CURRENT_PROJECT_VERSION: 2
         CLANG_ENABLE_OBJC_ARC: YES
-        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        # ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GCC_OPTIMIZATION_LEVEL: "1"
         GCC_WARN_INHIBIT_ALL_WARNINGS: YES
         GCC_PREPROCESSOR_DEFINITIONS: "kAudioUnitSubType_DefaultOutput=kAudioUnitSubType_RemoteIO"
