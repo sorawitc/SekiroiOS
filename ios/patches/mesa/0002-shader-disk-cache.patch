@@ -1,0 +1,47 @@
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -314,6 +314,10 @@
+       dev->has_queue = true;
+    }
+ 
++   // DXVK can leave the Vulkan cache argument null. Share active shaders
++   // without keeping every Metal pipeline resident for the whole session.
++   struct vk_pipeline_cache_create_info cache_info = { .weak_ref = true };
++   dev->vk.mem_cache = vk_pipeline_cache_create(&dev->vk, &cache_info, NULL);
+    result = kk_device_init_meta(dev);
+    if (result != VK_SUCCESS)
+       goto fail_mem_cache;
+@@ -347,6 +351,8 @@
+ fail_meta:
+    kk_device_finish_meta(dev);
+ fail_mem_cache:
++   if (dev->vk.mem_cache)
++      vk_pipeline_cache_destroy(dev->vk.mem_cache, NULL);
+    if (dev->has_queue) {
+       kk_queue_finish(dev, &dev->queue);
+       dev->has_queue = false;
+@@ -380,6 +386,8 @@
+    /* Meta first since it may destroy Vulkan objects */
+    kk_device_finish_meta(dev);
+    kk_device_finish_lib(dev);
++   if (dev->vk.mem_cache)
++      vk_pipeline_cache_destroy(dev->vk.mem_cache, NULL);
+    kk_query_table_finish(dev, &dev->occlusion_queries);
+    kk_destroy_sampler_heap(dev, &dev->samplers);
+ 
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -983,6 +983,13 @@
+    STATIC_ASSERT(BLAKE3_KEY_LEN >= VK_UUID_SIZE);
+    memcpy(pdev->vk.properties.pipelineCacheUUID, blake3, VK_UUID_SIZE);
+    memcpy(pdev->vk.properties.shaderBinaryUUID, blake3, VK_UUID_SIZE);
++#ifdef ENABLE_SHADER_CACHE
++   char version[BLAKE3_KEY_LEN * 2 + 1];
++   _mesa_blake3_format(version, blake3);
++   pdev->vk.disk_cache = disk_cache_create("Sekiro-KK", version, 0);
++   fprintf(stderr, "[graphics] shader disk cache %s\n",
++           pdev->vk.disk_cache ? "ready" : "unavailable");
++#endif
+ }
+ 
+ static void

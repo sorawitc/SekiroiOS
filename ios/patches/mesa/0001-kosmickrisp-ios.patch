@@ -1,0 +1,393 @@
+diff --git a/src/kosmickrisp/bridge/mtl_bridge.h b/src/kosmickrisp/bridge/mtl_bridge.h
+index 2e5f83e..1d77501 100644
+--- a/src/kosmickrisp/bridge/mtl_bridge.h
++++ b/src/kosmickrisp/bridge/mtl_bridge.h
+@@ -37,6 +37,11 @@
+ #include "mtl_texture.h"
+ 
+ mtl_texture *mtl_drawable_get_texture(void *drawable_ptr);
++/* MESA_KK_LEGACY_PRESENT: the texture the final blit renders into instead of the drawable's (see
++ * mtl_command_queue_signal_drawable), and the drawable's link to it for the WSI present. */
++mtl_texture *mtl_new_texture_like_drawable(mtl_device *dev, void *drawable_ptr);
++bool mtl_texture_matches_drawable(mtl_texture *tex, void *drawable_ptr);
++void mtl_drawable_set_present_source(void *drawable_ptr, mtl_texture *tex);
+ 
+ void *mtl_retain(void *handle);
+ void mtl_release(void *handle);
+diff --git a/src/kosmickrisp/bridge/mtl_bridge.m b/src/kosmickrisp/bridge/mtl_bridge.m
+index a5ef514..b30e4fe 100644
+--- a/src/kosmickrisp/bridge/mtl_bridge.m
++++ b/src/kosmickrisp/bridge/mtl_bridge.m
+@@ -4,6 +4,9 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include <objc/runtime.h>
++#import <Metal/Metal.h>
++#import <QuartzCore/CAMetalLayer.h>
+ #include "mtl_bridge.h"
+ 
+ // kk_image_layout.h should also includes "vulkan/vulkan.h", but just to be safe
+@@ -31,6 +34,34 @@
+    }
+ }
+ 
++mtl_texture *
++mtl_new_texture_like_drawable(mtl_device *dev, void *drawable_ptr)
++{
++   @autoreleasepool {
++      id<MTLTexture> t = ((id<CAMetalDrawable>)drawable_ptr).texture;
++      MTLTextureDescriptor *d =
++         [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:t.pixelFormat width:t.width height:t.height
++                                                        mipmapped:NO];
++      d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
++      d.storageMode = MTLStorageModePrivate;
++      return [(id<MTLDevice>)dev newTextureWithDescriptor:d];
++   }
++}
++
++bool
++mtl_texture_matches_drawable(mtl_texture *tex, void *drawable_ptr)
++{
++   id<MTLTexture> a = (id<MTLTexture>)tex, b = ((id<CAMetalDrawable>)drawable_ptr).texture;
++   return a.width == b.width && a.height == b.height && a.pixelFormat == b.pixelFormat;
++}
++
++void
++mtl_drawable_set_present_source(void *drawable_ptr, mtl_texture *tex)
++{
++   objc_setAssociatedObject((id)drawable_ptr, sel_registerName("mesaPresentSource"), (id)tex,
++                            OBJC_ASSOCIATION_RETAIN);
++}
++
+ void *
+ mtl_retain(void *handle)
+ {
+diff --git a/src/kosmickrisp/bridge/mtl_command_queue.m b/src/kosmickrisp/bridge/mtl_command_queue.m
+index c8ed5bb..e10c29c 100644
+--- a/src/kosmickrisp/bridge/mtl_command_queue.m
++++ b/src/kosmickrisp/bridge/mtl_command_queue.m
+@@ -8,6 +8,11 @@
+ 
+ #include <Metal/MTLDevice.h>
+ #include <Metal/MTLCommandQueue.h>
++#include <Metal/MTLEvent.h>
++#include <objc/runtime.h>
++#include <stdlib.h>
++#include <dlfcn.h>
++#include <dispatch/dispatch.h>
+ 
+ /* MTL4CommitOptions */
+ mtl_commit_options *
+@@ -38,6 +43,14 @@
+                            ? (enum mtl_command_queue_error)error.code
+                            : MTL_COMMAND_QUEUE_ERROR_NONE,
+             };
++            // Optional host telemetry. Keep the driver usable without a HUD.
++            static dispatch_once_t once;
++            static void (*report)(double, double);
++            dispatch_once(&once, ^{
++               report = dlsym(RTLD_MAIN_ONLY, "doom_record_gpu");
++            });
++            if (report && !error)
++               report(feedback_data.gpu_start, feedback_data.gpu_end);
+             callback(&feedback_data);
+          }
+       }];
+@@ -115,6 +128,8 @@
+    @autoreleasepool {
+       id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)queue;
+       id<MTLDrawable> d = (id<MTLDrawable>)drawable;
++      if (getenv("MESA_KK_LEGACY_PRESENT"))
++         return;   /* the queue doesn't write the drawable in this mode */
+       [q waitForDrawable:d];
+    }
+ }
+@@ -125,6 +140,25 @@
+    @autoreleasepool {
+       id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)queue;
+       id<MTLDrawable> d = (id<MTLDrawable>)drawable;
+-      [q signalDrawable:d];
++      if (!getenv("MESA_KK_LEGACY_PRESENT"))
++         [q signalDrawable:d];
++      /* MESA_KK_LEGACY_PRESENT: tools that draw over the game by hooking -[MTLCommandBuffer presentDrawable:]
++       * (the Steam overlay) never see Metal 4 presents, and the overlay can swap in a drawable texture this queue
++       * can't write (it isn't in the residency set). In this mode the queue renders the final blit into a
++       * texture of its own (kk_bind_drawable_to_vkimage) and records an event that fires when that is done;
++       * the WSI then copies it into the drawable and presents through a Metal 3 command buffer. */
++      if (getenv("MESA_KK_LEGACY_PRESENT")) {
++         static id<MTLSharedEvent> event;
++         static uint64_t value;
++         uint64_t v;
++         @synchronized ([MTLSharedEventListener class]) {
++            if (!event)
++               event = [q.device newSharedEvent];
++            v = ++value;
++         }
++         [q signalEvent:event value:v];
++         objc_setAssociatedObject(d, sel_registerName("mesaPresentEvent"), @[ event, @(v) ],
++                                  OBJC_ASSOCIATION_RETAIN);
++      }
+    }
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_bo.c b/src/kosmickrisp/vulkan/kk_bo.c
+index 5562b61..756b065 100644
+--- a/src/kosmickrisp/vulkan/kk_bo.c
++++ b/src/kosmickrisp/vulkan/kk_bo.c
+@@ -15,7 +15,46 @@
+ 
+ #if DETECT_OS_APPLE
+ #include <mach/mach_init.h>
++#include <TargetConditionals.h>
++#if TARGET_OS_IPHONE
++/* <mach/mach_vm.h> is unsupported on iOS; vm_address_t is 64-bit on arm64, so
++ * the vm_* equivalents behave the same. */
++#include <mach/vm_map.h>
++
++static inline kern_return_t
++mach_vm_remap(vm_map_t target, uint64_t *dst, uint64_t size, uint64_t mask,
++              int flags, vm_map_t src_task, uint64_t src, boolean_t copy,
++              vm_prot_t *cur_prot, vm_prot_t *max_prot, vm_inherit_t inherit)
++{
++   vm_address_t d = (vm_address_t)*dst;
++   kern_return_t r = vm_remap(target, &d, size, mask, flags, src_task,
++                              (vm_address_t)src, copy, cur_prot, max_prot,
++                              inherit);
++   *dst = d;
++   return r;
++}
++
++static inline kern_return_t
++mach_vm_map(vm_map_t target, uint64_t *addr, uint64_t size, uint64_t mask,
++            int flags, mem_entry_name_port_t object, uint64_t offset,
++            boolean_t copy, vm_prot_t cur_prot, vm_prot_t max_prot,
++            vm_inherit_t inherit)
++{
++   vm_address_t a = (vm_address_t)*addr;
++   kern_return_t r = vm_map(target, &a, size, mask, flags, object, offset, copy,
++                            cur_prot, max_prot, inherit);
++   *addr = a;
++   return r;
++}
++
++static inline kern_return_t
++mach_vm_deallocate(vm_map_t target, uint64_t addr, uint64_t size)
++{
++   return vm_deallocate(target, (vm_address_t)addr, size);
++}
++#else
+ #include <mach/mach_vm.h>
++#endif /* TARGET_OS_IPHONE */
+ #endif /* DETECT_OS_APPLE */
+ 
+ VkResult
+diff --git a/src/kosmickrisp/vulkan/kk_image.c b/src/kosmickrisp/vulkan/kk_image.c
+index dd4ad75..5b59fdb 100644
+--- a/src/kosmickrisp/vulkan/kk_image.c
++++ b/src/kosmickrisp/vulkan/kk_image.c
+@@ -647,6 +647,11 @@ kk_image_finish(struct kk_device *dev, struct kk_image *image,
+                             pAllocator);
+    }
+ 
++   if (image->legacy_present_tex) {
++      kk_device_remove_buffer_from_residency_set(dev, image->legacy_present_tex);
++      mtl_release(image->legacy_present_tex);
++      image->legacy_present_tex = NULL;
++   }
+    vk_image_finish(&image->vk);
+ }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_image.h b/src/kosmickrisp/vulkan/kk_image.h
+index 40e75a2..deb332f 100644
+--- a/src/kosmickrisp/vulkan/kk_image.h
++++ b/src/kosmickrisp/vulkan/kk_image.h
+@@ -55,6 +55,9 @@ struct kk_image {
+ 
+    uint8_t plane_count;
+    struct kk_image_plane planes[3];
++
++   /* MESA_KK_LEGACY_PRESENT: swapchain blit target used instead of the drawable's texture */
++   mtl_texture *legacy_present_tex;
+ };
+ 
+ #define kk_foreach_slice(ndx, image, subresource_member)                       \
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 2334342..273fa7a 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -21,6 +21,29 @@
+ #include "kosmickrisp/bridge/vk_to_mtl_map.h"
+ #include "kosmickrisp/compiler/nir_to_msl.h"
+ 
++/* Recomp-Framework: the Metal math mode for compiled shaders. MESA_KK_MATH_MODE=fast|relaxed|safe sets it for all
++ * stages (default fast) and MESA_KK_VS_MATH_MODE for vertex shaders only. Games written for desktop drivers can
++ * rely on IEEE infinities (x / 0 = inf, saturate(inf) = 1), which fast math assumes never happen: id Tech 6's
++ * particle vertex shaders divide by zero for every particle with the default fade and lose the whole vertex. */
++static enum mtl_math_mode
++kk_parse_math_mode(const char *e, enum mtl_math_mode def)
++{
++   return e && !strcmp(e, "safe")      ? MTL_MATH_MODE_SAFE
++          : e && !strcmp(e, "relaxed") ? MTL_MATH_MODE_RELAXED
++          : e && !strcmp(e, "fast")    ? MTL_MATH_MODE_FAST
++                                       : def;
++}
++static enum mtl_math_mode
++kk_shader_math_mode(bool vertex)
++{
++   static int mode = -1, vs_mode = -1;
++   if (mode < 0) {
++      mode = kk_parse_math_mode(getenv("MESA_KK_MATH_MODE"), MTL_MATH_MODE_FAST);
++      vs_mode = kk_parse_math_mode(getenv("MESA_KK_VS_MATH_MODE"), (enum mtl_math_mode)mode);
++   }
++   return (enum mtl_math_mode)(vertex ? vs_mode : mode);
++}
++
+ #include "nir_builder.h"
+ #include "nir_lower_blend.h"
+ 
+@@ -1289,7 +1312,7 @@ kk_compile_compute_pipeline(struct kk_device *device,
+ 
+    mtl_library *library = mtl_new_library(
+       device->mtl_compiler_handle, data->code, pdev->info.msl_version,
+-      MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
++      kk_shader_math_mode(false), MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
+    if (library == NULL)
+       return VK_ERROR_INVALID_SHADER_NV;
+ 
+@@ -1562,7 +1585,7 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
+    const struct msl_compile_data *vs_data = &vs->msl_data[vs_stage];
+    mtl_library *vertex_library = mtl_new_library(
+       device->mtl_compiler_handle, vs_data->code, pdev->info.msl_version,
+-      MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
++      kk_shader_math_mode(true), MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
+    if (vertex_library == NULL)
+       return VK_ERROR_INVALID_SHADER_NV;
+ 
+@@ -1573,7 +1596,7 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
+    const struct msl_compile_data *fs_data = &vs->msl_data[MESA_SHADER_FRAGMENT];
+    mtl_library *fragment_library = mtl_new_library(
+       device->mtl_compiler_handle, fs_data->code, pdev->info.msl_version,
+-      MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
++      kk_shader_math_mode(false), MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
+    if (fragment_library == NULL) {
+       result = VK_ERROR_INVALID_SHADER_NV;
+       goto destroy_vertex;
+diff --git a/src/kosmickrisp/vulkan/kk_wsi.c b/src/kosmickrisp/vulkan/kk_wsi.c
+index d863766..492931c 100644
+--- a/src/kosmickrisp/vulkan/kk_wsi.c
++++ b/src/kosmickrisp/vulkan/kk_wsi.c
+@@ -54,6 +54,21 @@ kk_bind_drawable_to_vkimage(VkImage vk_image, void *drawable)
+    VK_FROM_HANDLE(kk_image, image, vk_image);
+    mtl_texture *texture = mtl_drawable_get_texture(drawable);
+ 
++   if (getenv("MESA_KK_LEGACY_PRESENT")) {   /* see mtl_command_queue_signal_drawable */
++      struct kk_device *dev = container_of(image->vk.base.device, struct kk_device, vk);
++      if (!image->legacy_present_tex ||
++          !mtl_texture_matches_drawable(image->legacy_present_tex, drawable)) {
++         if (image->legacy_present_tex) {
++            kk_device_remove_buffer_from_residency_set(dev, image->legacy_present_tex);
++            mtl_release(image->legacy_present_tex);
++         }
++         image->legacy_present_tex = mtl_new_texture_like_drawable(dev->mtl_handle, drawable);
++         kk_device_add_buffer_to_residency_set(dev, image->legacy_present_tex);
++      }
++      texture = image->legacy_present_tex;
++      mtl_drawable_set_present_source(drawable, texture);
++   }
++
+    /* This should only be called for swapchain binding. */
+    assert(image->plane_count == 1);
+    struct kk_image_plane *plane = &image->planes[0];
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+index b1e3f2e..694d052 100644
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include <stdlib.h>
+ #include "vk_instance.h"
+ #include "vk_physical_device.h"
+ #include "vk_util.h"
+@@ -900,7 +901,9 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+     * set the framebuffer only usage.
+     */
+    const bool layer_opaque = opaque_composition && wsi_device->sw;
+-   const bool framebuffer_only = !wsi_device->sw;
++   /* MESA_KK_LEGACY_PRESENT copies the frame into the drawable with a blit, which framebuffer-only drawables
++    * don't allow */
++   const bool framebuffer_only = !wsi_device->sw && !getenv("MESA_KK_LEGACY_PRESENT");
+ 
+    VkResult result = wsi_metal_layer_configure(metal_surface->pLayer,
+       pCreateInfo->imageExtent.width, pCreateInfo->imageExtent.height,
+diff --git a/src/vulkan/wsi/wsi_common_metal_layer.m b/src/vulkan/wsi/wsi_common_metal_layer.m
+index 6308d70..55842e9 100644
+--- a/src/vulkan/wsi/wsi_common_metal_layer.m
++++ b/src/vulkan/wsi/wsi_common_metal_layer.m
+@@ -8,6 +8,9 @@
+ 
+ #include "vk_format.h"
+ 
++#include <objc/runtime.h>
++#include <stdio.h>
++#include <stdlib.h>
+ #import <QuartzCore/CAMetalLayer.h>
+ #import <Metal/Metal.h>
+ 
+@@ -139,7 +142,9 @@
+ wsi_metal_layer_set_immediate(const CAMetalLayer *metal_layer,
+                               bool enable_immediate)
+ {
++#if !__is_target_os(ios)
+    metal_layer.displaySyncEnabled = !enable_immediate;
++#endif
+ }
+ 
+ VkResult
+@@ -167,10 +172,12 @@
+       metal_layer.allowsNextDrawableTimeout = YES;
+       metal_layer.framebufferOnly = framebuffer_only;
+ 
+-      metal_layer.maximumDrawableCount = image_count;
++      metal_layer.maximumDrawableCount = image_count < 3 ? image_count + 1 : image_count;
+       metal_layer.drawableSize = (CGSize){.width = width, .height = height};
+       metal_layer.opaque = enable_opaque;
++#if !__is_target_os(ios)
+       metal_layer.displaySyncEnabled = !enable_immediate;
++#endif
+       metal_layer.pixelFormat = metal_format;
+ 
+       metal_layer.colorspace = cg_color_space;
+@@ -363,7 +370,30 @@
+ {
+    @autoreleasepool {
+       id<CAMetalDrawable> drawable = [(id<CAMetalDrawable>)*drawable_ptr autorelease];
+-      [drawable present];
++      /* set by the driver under MESA_KK_LEGACY_PRESENT: after the driver's rendering is done, copy its frame
++       * into the drawable and present through a Metal 3 command buffer, so presentDrawable: hooks (the Steam
++       * overlay) can draw */
++      NSArray *ev = objc_getAssociatedObject(drawable, sel_registerName("mesaPresentEvent"));
++      if (ev) {
++         id<MTLSharedEvent> event = ev[0];
++         static id<MTLCommandQueue> queue;
++         @synchronized ([MTLSharedEventListener class]) {
++            if (!queue)   /* (the event's device is nil when a Metal 4 queue signals it) */
++               queue = [drawable.texture.device newCommandQueue];
++         }
++         id<MTLCommandBuffer> cb = [queue commandBuffer];
++         [cb encodeWaitForEvent:event value:[ev[1] unsignedLongLongValue]];
++         id<MTLTexture> src = objc_getAssociatedObject(drawable, sel_registerName("mesaPresentSource"));
++         if (src) {   /* the driver rendered the frame into its own texture: copy it into the drawable */
++            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
++            [blit copyFromTexture:src toTexture:drawable.texture];
++            [blit endEncoding];
++         }
++         [cb presentDrawable:drawable];
++         [cb commit];
++      } else {
++         [drawable present];
++      }
+ 
+       *drawable_ptr = nil;
+    }

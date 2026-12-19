@@ -31,6 +31,9 @@ static _Atomic int g_pointer_locked;
 static int g_scr_w = 1920, g_scr_h = 1080, g_scr_hz = 60;   // landscape native pixels
 static UIViewController *g_root;
 static UIView *g_controls;
+static UIButton *g_display;
+static _Atomic BOOL g_touch_hidden;
+static void refreshControls(void);
 static int g_vw, g_vh;                          // emulated display mode (0 = native)
 static double g_sens = 1.0;                     // look sensitivity multiplier (SENS button), touch and gyro
 static _Atomic int g_iface_orient;               // UIInterfaceOrientation, kept current from the main thread
@@ -160,8 +163,12 @@ static void layout_view(RTView *v) {
     CGRect b = g_root.view.bounds;
     if (b.size.width < 1 || b.size.height < 1 || v.gw < 1 || v.gh < 1) return;
     double k = fmin(b.size.width / v.gw, b.size.height / v.gh);   // points per guest pixel
-    CGRect f = CGRectMake(floor((b.size.width - v.gw * k) / 2), floor((b.size.height - v.gh * k) / 2), v.gw * k, v.gh * k);
-    v.frame = f;
+    // Scale the presentation only. Mesa queries bounds to size its swapchain.
+    v.bounds = CGRectMake(0, 0, v.gw * k, v.gh * k);
+    v.center = CGPointMake(CGRectGetMidX(b), CGRectGetMidY(b));
+    BOOL fit = [NSUserDefaults.standardUserDefaults boolForKey:@"fitScreen"];
+    v.transform = fit ? CGAffineTransformIdentity :
+        CGAffineTransformMakeScale(b.size.width / v.bounds.size.width, b.size.height / v.bounds.size.height);
     v.pxPerPt = 1.0 / k;
     // a hair above 1/k: bounds x scale (the surface size Mesa reports, truncated) would otherwise come out as
     // 1919.9999 x 1079.9999 for 1920x1080, and DXVK made a 1919x1079 swapchain
@@ -256,7 +263,7 @@ void cocoa_set_cursor_pos(int x, int y) { atomic_store(&g_cx, x); atomic_store(&
 void cocoa_cursor_visible(int v) {
     atomic_store(&g_pointer_locked, !v);
     rt_log("[cocoa] mouse capture %s\n", v ? "off" : "on");
-    dispatch_async(dispatch_get_main_queue(), ^{ [g_root setNeedsUpdateOfPrefersPointerLocked]; g_controls.hidden = v; });
+    dispatch_async(dispatch_get_main_queue(), ^{ [g_root setNeedsUpdateOfPrefersPointerLocked]; refreshControls(); });
 }
 void cocoa_mouse_delta(int *dx, int *dy) { *dx = atomic_exchange(&g_dx, 0); *dy = atomic_exchange(&g_dy, 0); }
 
@@ -390,7 +397,7 @@ static void attach_mouse(GCMouse *m) {
 // ---------------- on-screen keys ----------------
 // A row of buttons over the game for the keys menus need without a keyboard (Space to continue, Esc, Enter, arrows).
 static UIView *g_overlay;
-static void overlay_front(void) { if (g_controls) [g_root.view bringSubviewToFront:g_controls]; if (g_overlay) [g_root.view bringSubviewToFront:g_overlay]; }
+static void overlay_front(void) { if (g_controls) [g_root.view bringSubviewToFront:g_controls]; if (g_overlay) [g_root.view bringSubviewToFront:g_overlay]; if (g_display) [g_root.view bringSubviewToFront:g_display]; }
 static void send_key(int mac, uint16_t ch, int down) {
     uint64_t hwnd = atomic_load(&g_key_hwnd);
     if (!hwnd) return;
@@ -624,6 +631,72 @@ static void build_controls(void) {
 }
 
 
+static void refreshControls(void) {
+    BOOL connected = NO;
+    for (GCController *controller in GCController.controllers) {
+        if (controller.extendedGamepad) connected = YES;
+    }
+    RTControlsView *controls = (RTControlsView *)g_controls;
+    BOOL hide = connected || !atomic_load(&g_pointer_locked);
+    if (hide && !controls.hidden) {
+        controls.stick.dirs = 0;
+        controls.stick.tracking = nil;
+        controls.stick.knob.center = CGPointMake(CGRectGetMidX(controls.stick.bounds), CGRectGetMidY(controls.stick.bounds));
+        [controls setNeedsLayout];
+        for (RTActionButton *button in controls.buttons) {
+            if (button.tracking && button.kind != ACT_CUSTOM) [button fire:0];
+        }
+    }
+    if (connected && !g_overlay.hidden) {
+        for (UIView *row in g_overlay.subviews) {
+            for (UIView *key in row.subviews) {
+                if ([key isKindOfClass:RTKeyButton.class] && ((RTKeyButton *)key).tracking)
+                    [(RTKeyButton *)key released];
+            }
+        }
+    }
+    controls.hidden = hide;
+    g_overlay.hidden = connected;
+    atomic_store(&g_touch_hidden, hide);
+}
+
+static void installDisplayMenu(void) {
+    g_display = [UIButton buttonWithType:UIButtonTypeSystem];
+    g_display.translatesAutoresizingMaskIntoConstraints = NO;
+    g_display.accessibilityLabel = @"Display settings";
+    [g_display setImage:[UIImage systemImageNamed:@"slider.horizontal.3"] forState:UIControlStateNormal];
+    g_display.tintColor = UIColor.whiteColor;
+    g_display.backgroundColor = [UIColor colorWithWhite:0 alpha:0.42];
+    g_display.layer.cornerRadius = 10;
+    g_display.showsMenuAsPrimaryAction = YES;
+    g_display.menu = [UIMenu menuWithChildren:@[
+        [UIDeferredMenuElement elementWithUncachedProvider:^(void (^completion)(NSArray<UIMenuElement *> *)) {
+            NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
+            BOOL fit = [prefs boolForKey:@"fitScreen"];
+            UIAction *stretch = [UIAction actionWithTitle:@"Stretch to fill" image:nil identifier:nil handler:^(UIAction *sender) {
+                [prefs setBool:fit forKey:@"fitScreen"];
+                relayout_all();
+            }];
+            stretch.state = fit ? UIMenuElementStateOff : UIMenuElementStateOn;
+            BOOL original = [prefs boolForKey:@"useOriginalGraphics"];
+            UIAction *speed = [UIAction actionWithTitle:@"Performance · 720p Low" image:nil identifier:nil handler:^(UIAction *sender) {
+                [prefs setBool:!original forKey:@"useOriginalGraphics"];
+            }];
+            speed.state = original ? UIMenuElementStateOff : UIMenuElementStateOn;
+            speed.subtitle = @"Restart to apply or restore previous graphics";
+            completion(@[stretch, speed]);
+        }]
+    ]];
+    [g_root.view addSubview:g_display];
+    UILayoutGuide *safe = g_root.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [g_display.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-8],
+        [g_display.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8],
+        [g_display.widthAnchor constraintEqualToConstant:44],
+        [g_display.heightAnchor constraintEqualToConstant:40]
+    ]];
+}
+
 // ---------------- gyro aiming ----------------
 // Turning the phone about the world's vertical axis turns the view; tilting it about the screen's horizontal axis
 // looks up/down. Rotation rates come from CMDeviceMotion (gravity gives the vertical axis, so it works at any tilt).
@@ -636,7 +709,7 @@ static void start_gyro(void) {
     [g_motion startDeviceMotionUpdatesToQueue:[NSOperationQueue new] withHandler:^(CMDeviceMotion *m, NSError *err) {
         if (!m) return;
         double dt = lastT ? m.timestamp - lastT : 0; lastT = m.timestamp;
-        if (dt <= 0 || dt > 0.1 || !atomic_load(&g_gyro_on) || g_controls.hidden) return;
+        if (dt <= 0 || dt > 0.1 || !atomic_load(&g_gyro_on) || atomic_load(&g_touch_hidden)) return;
         uint64_t hwnd = atomic_load(&g_key_hwnd); if (!hwnd) return;
         CMRotationRate r = m.rotationRate; CMAcceleration g = m.gravity;
         { static double px, py, pz; static int cnt; static double gx, gy, gz;   // diagnostics: peak rate per axis every 0.5 s
@@ -685,6 +758,8 @@ void cocoa_ios_start(void) {
     request_high_refresh();
     { NSUserDefaults *d = NSUserDefaults.standardUserDefaults; if ([d objectForKey:@"sens"]) g_sens = [d doubleForKey:@"sens"]; atomic_store(&g_gyro_on, [d boolForKey:@"gyro"]); }
     build_controls();
+    installDisplayMenu();
+    refreshControls();
     start_gyro();
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
     if (GCKeyboard.coalescedKeyboard) attach_keyboard(GCKeyboard.coalescedKeyboard);
@@ -693,5 +768,11 @@ void cocoa_ios_start(void) {
     [nc addObserverForName:GCMouseDidConnectNotification object:nil queue:nil usingBlock:^(NSNotification *n) { attach_mouse(n.object); }];
     [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { win_from_cocoa(0, WM_ACTIVATEAPP, 1, 0); }];
     [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { win_from_cocoa(0, WM_ACTIVATEAPP, 0, 0); }];
+    for (NSNotificationName event in @[GCControllerDidConnectNotification, GCControllerDidDisconnectNotification,
+                                       UIApplicationDidBecomeActiveNotification]) {
+        [nc addObserverForName:event object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+            dispatch_async(dispatch_get_main_queue(), ^{ refreshControls(); });
+        }];
+    }
     gamepad_start();
 }

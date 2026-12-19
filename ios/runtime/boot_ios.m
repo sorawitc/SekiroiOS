@@ -5,6 +5,7 @@
 // bundle when there is one (a DRM-free copy of the exe, made at build time), else <game folder>/<rt_game.exe>.
 // From the DOOM iOS port (DOOM-Recomp PR #4), made game-agnostic.
 #import <UIKit/UIKit.h>
+#import "graphics.h"
 #import <AVFAudio/AVFAudio.h>
 #include <limits.h>
 #include <mach-o/dyld.h>
@@ -244,6 +245,7 @@ static int is_game_dir(const char *d) {
     static char *argv0[] = { NULL, NULL };
     argv0[0] = (char *)rt_game.name;
     g_argc = 1; g_argv = argv0;
+    applyGraphicsChoice(NSHomeDirectory(), NSUserDefaults.standardUserDefaults);
     start_game();
 }
 @end

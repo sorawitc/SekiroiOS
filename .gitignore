@@ -8,6 +8,11 @@
 !/src/
 !/tools/
 !/ios/
+!/docs/
+!/third-party/
 /ios/build/
+/ios/app/*.xcodeproj/
+/ios/app/Assets.xcassets/
 .DS_Store
+._*
 __pycache__/

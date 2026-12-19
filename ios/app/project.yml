@@ -1,0 +1,56 @@
+name: Sekiro
+options:
+  deploymentTarget:
+    iOS: "26.0"
+settings:
+  base:
+    DEVELOPMENT_TEAM: ""   # pass yours to xcodebuild, or choose it in Xcode
+    CODE_SIGN_STYLE: Automatic
+targets:
+  Sekiro:
+    type: application
+    platform: iOS
+    sources:
+      - path: Assets.xcassets   # your own app icon, if you want one
+        optional: true
+      - path: ../runtime
+      - path: ../../src
+      - path: ../../framework/runtime
+        includes: [teb.c, vulkan.c, window.c, bcrypt.c, input.c, xaudio2.c, pdh.c, system.c, dinput.c, sockets.c, wasapi.c, fiber.c, user32.c, native.c, spvfix.c, xreverb.c, winhttp.m, gamepad.m, gpucapture.m]
+      - path: ../build/rt.c
+      - path: ../build/steam.c
+      - path: ../build/handles.c
+      - path: ../build/kernel32.c
+      - path: ../build/files.c
+      - path: ../build/sekiro.unpacked.exe
+        buildPhase: resources
+      - path: ../build/dxvk-2.7.1/x64/dxgi.dll
+        buildPhase: resources
+      - path: ../build/dxvk-2.7.1/x64/d3d11.dll
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.sekiro
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ENABLE_DEBUG_DYLIB: NO
+        ENABLE_PREVIEWS: NO
+        GCC_SYMBOLS_PRIVATE_EXTERN: NO
+        CODE_SIGN_ENTITLEMENTS: Sekiro.entitlements
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_FILE: Info.plist
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: 2
+        CLANG_ENABLE_OBJC_ARC: YES
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GCC_OPTIMIZATION_LEVEL: "1"
+        GCC_WARN_INHIBIT_ALL_WARNINGS: YES
+        GCC_PREPROCESSOR_DEFINITIONS: "kAudioUnitSubType_DefaultOutput=kAudioUnitSubType_RemoteIO"
+        HEADER_SEARCH_PATHS: "$(SRCROOT)/../../framework/runtime $(SRCROOT)/../../framework/third_party/vulkan/include"
+        OTHER_CFLAGS: "-include $(SRCROOT)/../runtime/ios_compat.h -DRT_RELAX_FP -mcpu=apple-m3"
+        LIBRARY_SEARCH_PATHS: "$(SRCROOT)/../build"
+        OTHER_LDFLAGS: "-lgame -Wl,-force_load,$(SRCROOT)/../build/libfmodex64.a -Wl,-force_load,$(SRCROOT)/../build/libfmod_event64.a -Wl,-force_load,$(SRCROOT)/../build/liboo2core_6_win64.a -Wl,-force_load,$(SRCROOT)/../build/libbink2w64.a -Wl,-force_load,$(SRCROOT)/../build/libdxgi.a -Wl,-force_load,$(SRCROOT)/../build/libd3d11.a -Wl,-export_dynamic -framework Metal -framework QuartzCore -framework AudioToolbox -framework CoreAudio -framework AVFAudio -framework GameController -framework CoreHaptics -framework CoreMotion -framework CoreGraphics -framework CoreFoundation -framework IOSurface"
+    dependencies:
+      - framework: ../build/libvulkan_kosmickrisp.dylib
+        link: false
+        embed: true
+        codeSign: true
