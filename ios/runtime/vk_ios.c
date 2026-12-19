@@ -147,10 +147,30 @@ static void pl_note(uint64_t t0, uint32_t count, const char *what) {
                (double)tot / 1e6 / (double)n, (unsigned long long)(__atomic_load_n(&pl_stats.max_ns, __ATOMIC_RELAXED) / 1000000),
                (unsigned long long)__atomic_load_n(&pl_stats.slow, __ATOMIC_RELAXED));
 }
+// Background compiles (ios/patches/mesa/0003-background-pipelines.patch): the driver returns the pipeline at once and
+// leaves its draws out until Metal has compiled it, so a new object shows up some frames late instead of stopping the
+// game. Only for pipelines that draw the scene's geometry: vertex buffers, at least one color target and a depth
+// buffer. Full-screen passes, lookup tables, UI and depth-only passes (shadow maps may be kept for many frames) are
+// compiled as before: what a left-out draw would miss there can stay wrong. RT_ASYNC_PIPELINES=0 turns it off.
+static void (*set_async_pipelines)(int);
+static int is_scene_geometry(const VkGraphicsPipelineCreateInfo *ci) {
+    if (!ci->pVertexInputState || !ci->pVertexInputState->vertexBindingDescriptionCount) return 0;
+    for (const VkBaseInStructure *s = ci->pNext; s; s = s->pNext) {
+        if (s->sType != VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO) continue;
+        const VkPipelineRenderingCreateInfo *r = (const void *)s;
+        if (r->depthAttachmentFormat == VK_FORMAT_UNDEFINED) return 0;
+        for (uint32_t i = 0; i < r->colorAttachmentCount; i++) if (r->pColorAttachmentFormats[i] != VK_FORMAT_UNDEFINED) return 1;
+    }
+    return 0;
+}
 static VkResult VKAPI_CALL create_gfx(VkDevice d, VkPipelineCache pc, uint32_t n, const VkGraphicsPipelineCreateInfo *ci,
                                       const VkAllocationCallbacks *a, VkPipeline *out) {
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    int async = set_async_pipelines != NULL;
+    for (uint32_t i = 0; async && i < n; i++) async = is_scene_geometry(&ci[i]);
+    if (async) set_async_pipelines(1);
     VkResult r = real_create_gfx(d, pc, n, ci, a, out);
+    if (async) set_async_pipelines(0);
     pl_note(t0, n, "graphics");
     return r;
 }
@@ -177,6 +197,9 @@ PFN_vkVoidFunction vkGetInstanceProcAddr(VkInstance instance, const char *name) 
         icd_gipa = (PFN_gipa)dlsym(h, "vk_icdGetInstanceProcAddr");
         if (!icd_gipa) { rt_log("[vulkan] %s has no vk_icdGetInstanceProcAddr\n", path); return NULL; }
         rt_log("[vulkan] KosmicKrisp ICD %s\n", path);
+        const char *e = getenv("RT_ASYNC_PIPELINES");
+        if (!e || *e != '0') set_async_pipelines = (void (*)(int))dlsym(h, "kk_set_async_pipelines");
+        rt_log("[vulkan] background pipeline compiles: %s\n", set_async_pipelines ? "on" : "off");
     }
     PFN_vkVoidFunction f = icd_gipa(instance, name);
     if (!f) return NULL;

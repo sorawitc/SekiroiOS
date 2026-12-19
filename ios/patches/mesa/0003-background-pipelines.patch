@@ -1,0 +1,239 @@
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -2350,6 +2350,11 @@
+ {
+    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+ 
++   /* Pipeline still compiling in the background: leave this draw out. The state
++    * stays dirty for the first draw that finds it ready. */
++   if (!kk_shader_can_draw(cmd->state.shaders[MESA_SHADER_VERTEX]))
++      return;
++
+    kk_flush_gfx_state(cmd);
+ 
+    data->restart = dyn->ia.primitive_restart_enable;
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -318,6 +318,9 @@
+    // without keeping every Metal pipeline resident for the whole session.
+    struct vk_pipeline_cache_create_info cache_info = { .weak_ref = true };
+    dev->vk.mem_cache = vk_pipeline_cache_create(&dev->vk, &cache_info, NULL);
++   dev->has_pipeline_queue = util_queue_init(
++      &dev->pipeline_queue, "kk-pipe", 64, 3, UTIL_QUEUE_INIT_RESIZE_IF_FULL,
++      NULL);
+    result = kk_device_init_meta(dev);
+    if (result != VK_SUCCESS)
+       goto fail_mem_cache;
+@@ -351,6 +354,8 @@
+ fail_meta:
+    kk_device_finish_meta(dev);
+ fail_mem_cache:
++   if (dev->has_pipeline_queue)
++      util_queue_destroy(&dev->pipeline_queue);
+    if (dev->vk.mem_cache)
+       vk_pipeline_cache_destroy(dev->vk.mem_cache, NULL);
+    if (dev->has_queue) {
+@@ -381,6 +386,13 @@
+     * may run into issues. */
+    if (dev->gpu_capture_active) {
+       mtl_stop_gpu_capture();
++   }
++
++   /* Finish the compiles still queued: they use the compiler. */
++   if (dev->has_pipeline_queue) {
++      util_queue_finish(&dev->pipeline_queue);
++      util_queue_destroy(&dev->pipeline_queue);
++      dev->has_pipeline_queue = false;
+    }
+ 
+    /* Meta first since it may destroy Vulkan objects */
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -19,6 +19,7 @@
+ #include "libkk_shaders.h"
+ 
+ #include "util/u_dynarray.h"
++#include "util/u_queue.h"
+ 
+ #include "vk_device.h"
+ #include "vk_meta.h"
+@@ -106,6 +107,10 @@
+    util_once_flag heap_init_once;
+ 
+    bool gpu_capture_active;
++
++   /* Background Metal render pipeline compiles (kk_shader.c). Keep last. */
++   struct util_queue pipeline_queue;
++   bool has_pipeline_queue;
+ };
+ 
+ VK_DEFINE_HANDLE_CASTS(kk_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -44,6 +44,8 @@
+    return (enum mtl_math_mode)(vertex ? vs_mode : mode);
+ }
+ 
++#include "util/os_time.h"
++#include "util/u_atomic.h"
+ #include "nir_builder.h"
+ #include "nir_lower_blend.h"
+ 
+@@ -862,6 +864,12 @@
+ 
+    struct kk_pipeline_handles *pipe = &shader->pipeline;
+ 
++   if (shader->async) {
++      util_queue_fence_wait(&shader->async_fence);
++      util_queue_fence_destroy(&shader->async_fence);
++      shader->async = false;
++   }
++
+    if (shader->info.stage == MESA_SHADER_COMPUTE) {
+       mtl_release(pipe->cs);
+       pipe->cs = NULL;
+@@ -1624,10 +1632,6 @@
+       if (vs->info.vs.rt_formats[i] != MTL_PIXEL_FORMAT_INVALID)
+          mtl_render_pipeline_descriptor_set_color_attachment_format(
+             pipeline_descriptor, i, vs->info.vs.rt_formats[i]);
+-   }
+-
+-   if (vs->info.vs.has_ds) {
+-      pipe->gfx.ds_handle = kk_compile_ds_state(device, &vs->info);
+    }
+ 
+    if (vs->info.vs.view_mask) {
+@@ -1654,8 +1658,80 @@
+    mtl_release(vertex_library);
+ 
+    return result;
++}
++
++/* Background render pipeline compiles.
++ *
++ * Metal takes 0.1 to 1 s for a new render pipeline, and an application without
++ * graphics pipeline libraries (DXVK) only asks for it when a draw needs it: the
++ * frame waits. When the application opts in, the thread's next pipelines are
++ * returned at once, with everything but the Metal pipeline, and draws that use
++ * them are left out until it is ready. Only for draws that are repeated every
++ * frame: the application must not opt in for passes whose result is kept. The
++ * driver's own (meta) pipelines are never created with this set. */
++static _Thread_local bool kk_async_pipelines;
++
++__attribute__((visibility("default"))) void kk_set_async_pipelines(int enable);
++
++void
++kk_set_async_pipelines(int enable)
++{
++   kk_async_pipelines = enable != 0;
++}
++
++static VkResult kk_compile_graphics_pipeline(struct kk_device *device,
++                                             struct kk_shader *vs);
++
++static void
++kk_async_pipeline_job(void *data, UNUSED void *gdata, UNUSED int thread_index)
++{
++   static uint32_t count, failed;
++   static uint64_t total_ns, max_ns;
++   struct kk_shader *vs = data;
++
++   uint64_t start = os_time_get_nano();
++   VkResult result = kk_compile_graphics_pipeline(vs->async_dev, vs);
++   uint64_t ns = os_time_get_nano() - start;
++
++   __atomic_store_n(&vs->async_done, 1u, __ATOMIC_RELEASE);
++
++   if (result != VK_SUCCESS)
++      fprintf(stderr, "[graphics] background pipeline compile failed (#%u)\n",
++              p_atomic_inc_return(&failed));
++   uint64_t total = p_atomic_add_return(&total_ns, ns), max = p_atomic_read(&max_ns);
++   while (ns > max) {
++      uint64_t seen = p_atomic_cmpxchg(&max_ns, max, ns);
++      if (seen == max)
++         break;
++      max = seen;
++   }
++   uint32_t n = p_atomic_inc_return(&count);
++   if (n % 50 == 0)
++      fprintf(stderr,
++              "[graphics] background pipelines: %u, %.1f ms on average, "
++              "slowest %.0f ms\n",
++              n, total / 1e6 / n, p_atomic_read(&max_ns) / 1e6);
+ }
+ 
++static VkResult
++kk_create_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
++{
++   if (vs->info.vs.has_ds)
++      vs->pipeline.gfx.ds_handle = kk_compile_ds_state(device, &vs->info);
++
++   /* Tessellation and geometry shaders also have compute pipelines. */
++   if (!kk_async_pipelines || !device->has_pipeline_queue ||
++       vs->info.vs.additional_stages_bits != BITFIELD_BIT(MESA_SHADER_FRAGMENT))
++      return kk_compile_graphics_pipeline(device, vs);
++
++   vs->async_dev = device;
++   vs->async = true;
++   util_queue_fence_init(&vs->async_fence);
++   util_queue_add_job(&device->pipeline_queue, vs, &vs->async_fence,
++                      kk_async_pipeline_job, NULL, 0);
++   return VK_SUCCESS;
++}
++
+ static bool
+ move_primitive_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+ {
+@@ -1823,7 +1899,7 @@
+                                      local_size_threads, &s->pipeline.cs);
+    } else {
+       gather_graphics_pipeline_create_info(state, shaders, total_shaders);
+-      result = kk_compile_graphics_pipeline(dev, shaders[0]);
++      result = kk_create_graphics_pipeline(dev, shaders[0]);
+ 
+       /* Free generated fragment shader */
+       if (shader_count != total_shaders)
+@@ -1952,7 +2028,7 @@
+          dev, &shader->msl_data[MESA_SHADER_COMPUTE], local_size_threads,
+          &shader->pipeline.cs);
+    } else if (info.stage == MESA_SHADER_VERTEX) {
+-      result = kk_compile_graphics_pipeline(dev, shader);
++      result = kk_create_graphics_pipeline(dev, shader);
+    }
+ 
+    if (result != VK_SUCCESS)
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -16,6 +16,7 @@
+ #include "poly/nir/poly_nir.h"
+ 
+ #include "vk_pipeline_cache.h"
++#include "util/u_queue.h"
+ 
+ #include "vk_shader.h"
+ 
+@@ -146,8 +147,24 @@
+    /* Compute pass of a GS. Its rasterization VS is in
+     * msl_data[MESA_SHADER_GEOMETRY]. */
+    struct msl_compile_data gs_main;
++
++   /* Render pipeline compiled in the background (vertex shaders only; it isn't
++    * serialized). async is set once, before the shader is visible to others. */
++   struct kk_device *async_dev;
++   struct util_queue_fence async_fence;
++   bool async;
++   uint32_t async_done;
+ };
+ 
++/* False while the render pipeline is still compiling, or if that failed: the
++ * draw has to be skipped. Pairs with the release store in the compile job. */
++static inline bool
++kk_shader_can_draw(const struct kk_shader *vs)
++{
++   return !vs->async || (__atomic_load_n(&vs->async_done, __ATOMIC_ACQUIRE) &&
++                         vs->pipeline.gfx.render != NULL);
++}
++
+ VK_DEFINE_NONDISP_HANDLE_CASTS(kk_shader, vk.base, VkShaderEXT,
+                                VK_OBJECT_TYPE_SHADER_EXT);
+ 
