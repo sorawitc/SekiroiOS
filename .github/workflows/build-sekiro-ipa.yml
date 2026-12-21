@@ -31,8 +31,10 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 360
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app
 
     steps:
       - name: Check Xcode and the iOS 26 SDK
