@@ -17,13 +17,12 @@ on:
   workflow_dispatch:
     inputs:
       cpu_target:
-        description: "CPU for -mcpu (apple-m3 for M3/M4 iPads, apple-a14 for A14/M1 devices)"
+        description: "CPU for -mcpu (apple-m3 for M3/M4 iPads)"
         required: true
         type: choice
         default: "apple-m3"
         options:
           - "apple-m3"
-          - "apple-a14"
       bundle_id:
         description: "Bundle identifier of the app"
         required: true

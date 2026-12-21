@@ -28,7 +28,7 @@ This downloads Mesa, applies `ios/patches/mesa`, and writes `ios/build/libvulkan
 ios/mac/build-mac.sh /path/to/Sekiro
 ```
 
-It translates about 237,000 functions, so the first run is long. Later runs only redo what changed. `JOBS=` sets the number of parallel compiles, and `CPU_TARGET=` the device's CPU (default `apple-m3`; `apple-a14` for older devices, also in `ios/app/project.yml`).
+It translates about 237,000 functions, so the first run is long. Later runs only redo what changed. `JOBS=` sets the number of parallel compiles, and `CPU_TARGET=` the device's CPU (default `apple-m3`, also in `ios/app/project.yml`).
 
 ## 5. Build the signed app
 

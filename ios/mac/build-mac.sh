@@ -26,7 +26,7 @@ PY=.venv/bin/python
 # -mcpu: the translated code keeps x86's memory order with an acquire load or release store for each guest access.
 # The default arm64 iOS CPU (apple-a7, ARMv8.0) makes those LDAR, which waits for every earlier STLR, and atomics
 # LDAXR/STLXR loops. Apple M3 and later (the iPad's M4) have RCpc and LSE: LDAPR, which x86's order allows to pass
-# an earlier store, and single-instruction atomics. CPU_TARGET= chooses another (apple-a14 for an A14/M1 device).
+# an earlier store, and single-instruction atomics.
 CPU_TARGET="${CPU_TARGET:-apple-m3}"
 CC=(xcrun clang -target arm64-apple-ios26.0 -mcpu="$CPU_TARGET" -isysroot "$SDK" -iframework "$SDK/System/Library/SubFrameworks")
 say() { printf '\n==> %s\n' "$*"; }

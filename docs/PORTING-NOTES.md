@@ -176,7 +176,7 @@ Options (environment variables):
 - `VULKAN_DYLIB`: the KosmicKrisp dylib to embed.
 - `SEKIRO_DIAG=1`: the diagnostics build (framework patches `0006`–`0008`).
 - `SEKIRO_PROFILE=1`: the main thread's profile (framework patch `0010`; light).
-- `CPU_TARGET`: the device's CPU for `-mcpu` (default `apple-m3`, for M3/M4 iPads; `apple-a14` for an A14/M1 one).
+- `CPU_TARGET`: the device's CPU for `-mcpu` (default `apple-m3`, for M3/M4 iPads).
 
 ## Test
 1. Install `ios/build/Sekiro.ipa` with iloader (Import IPA).
