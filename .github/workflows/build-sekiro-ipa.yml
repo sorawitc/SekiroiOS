@@ -24,7 +24,7 @@ on:
         description: "Bundle identifier of the app"
         required: true
         type: string
-        default: "com.example.sekiro"
+        default: "com.psnative.sekiro"
 
 permissions:
   contents: read
