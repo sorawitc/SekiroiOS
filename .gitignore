@@ -16,3 +16,6 @@
 .DS_Store
 ._*
 __pycache__/
+
+# GitHub Actions workflow
+!/.github/

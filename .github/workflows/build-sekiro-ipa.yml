@@ -1,0 +1,203 @@
+name: SekiroiOS - Build IPA (unsigned)
+
+# Builds ios/build/Sekiro.ipa on a GitHub macOS (Apple silicon) runner, following docs/BUILDING.md.
+# The IPA is NOT signed: sign and install it with iloader (or similar) on your own machine.
+#
+# The IPA contains code translated from your copy of the game. Run this only in a PRIVATE repository
+# (the first step refuses to run otherwise) and never share the artifact.
+#
+# Secret required:
+#   SEKIRO_FILES_URL  link to a zip with these files from your Steam copy (any folder layout inside):
+#                     sekiro.exe, sekiro.exe.unpacked.exe (Steamless output), fmodex64.dll,
+#                     fmod_event64.dll, oo2core_6_win64.dll, bink2w64.dll
+#                     The rest of the game (about 14 GB) is not needed to build; copy it to the iPad afterwards.
+#   Prefer a link only you can use. A public "Anyone with the link" URL lets anyone who has it download the files.
+
+on:
+  workflow_dispatch:
+    inputs:
+      cpu_target:
+        description: "CPU for -mcpu (apple-m3 for M3/M4 iPads, apple-a14 for A14/M1 devices)"
+        required: true
+        type: choice
+        default: "apple-m3"
+        options:
+          - "apple-m3"
+          - "apple-a14"
+      bundle_id:
+        description: "Bundle identifier of the app"
+        required: true
+        type: string
+        default: "com.example.sekiro"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 360
+
+    steps:
+      - name: Refuse to run in a public repository
+        shell: bash
+        env:
+          IS_PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          if [[ "$IS_PRIVATE" != "true" ]]; then
+            echo "::error::This repository is public. The IPA contains code translated from the game, so the build is refused."
+            exit 1
+          fi
+
+      - name: Checkout repository (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Check Xcode and the iOS 26 SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          SDK_VERSION="$(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "iPhoneOS SDK: $SDK_VERSION"
+          if [[ "${SDK_VERSION%%.*}" -lt 26 ]]; then
+            echo "::error::iPhoneOS SDK $SDK_VERSION is older than 26."
+            ls -d /Applications/Xcode*.app || true
+            exit 1
+          fi
+          df -h "$RUNNER_TEMP"
+
+      - name: Install build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install llvm libclc spirv-llvm-translator spirv-tools spirv-headers bison meson ninja pkg-config
+          # tools that build-driver.sh expects on PATH from Homebrew
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+
+      - name: Restore the graphics driver cache
+        id: driver-cache
+        uses: actions/cache@v4
+        with:
+          path: ios/build/libvulkan_kosmickrisp.dylib
+          key: kosmickrisp-${{ runner.os }}-${{ hashFiles('ios/mac/build-driver.sh', 'ios/patches/mesa/**') }}
+
+      - name: Build the graphics driver
+        if: steps.driver-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ios/mac/build-driver.sh
+          ls -lh ios/build/libvulkan_kosmickrisp.dylib
+
+      - name: Download the game files
+        env:
+          FILES_URL: ${{ secrets.SEKIRO_FILES_URL }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${FILES_URL:-}" ]]; then
+            echo "::error::Secret SEKIRO_FILES_URL is not set."
+            exit 1
+          fi
+
+          WORK="$RUNNER_TEMP/sekiro-files"
+          mkdir -p "$WORK"
+          ZIP="$WORK/files.zip"
+          UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36 Edg/129.0.0.0'
+
+          # Adds download=1 and keeps the other query parameters.
+          with_download_param() {
+            python3 - "$1" <<'PY'
+          import sys
+          from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+          p = urlparse(sys.argv[1])
+          q = [(k, v) for k, v in parse_qsl(p.query, keep_blank_values=True) if k.lower() != "download"]
+          q.append(("download", "1"))
+          print(urlunparse(p._replace(query=urlencode(q))))
+          PY
+          }
+
+          # Downloads one URL with a cookie jar (needed by OneDrive/SharePoint redirects) and accepts the
+          # result only if it is a zip file, not a login or error page.
+          try_download() {
+            local url="$1" jar status
+            jar="$(mktemp)"
+            rm -f "$ZIP"
+            set +e
+            curl --globoff --silent --show-error --fail --location --max-redirs 20 \
+              --retry 2 --retry-delay 2 --connect-timeout 30 --max-time 21000 \
+              --user-agent "$UA" --header 'Accept: */*' --header 'Accept-Language: en-US,en;q=0.9' \
+              --cookie-jar "$jar" --cookie "$jar" --output "$ZIP" "$url"
+            status=$?
+            set -e
+            rm -f "$jar"
+            if [[ "$status" -ne 0 ]]; then echo "curl failed (exit $status)"; rm -f "$ZIP"; return 1; fi
+            if [[ ! -s "$ZIP" ]]; then echo "empty file"; rm -f "$ZIP"; return 1; fi
+            if [[ "$(head -c 4 "$ZIP" | xxd -p)" != "504b0304" ]]; then
+              echo "not a zip file (first bytes: $(head -c 16 "$ZIP" | xxd -p))"
+              rm -f "$ZIP"
+              return 1
+            fi
+            return 0
+          }
+
+          echo "Trying the link as given..."
+          if ! try_download "$FILES_URL"; then
+            echo "Trying the link with download=1..."
+            if ! try_download "$(with_download_param "$FILES_URL")"; then
+              echo "::error::Could not download a zip from SEKIRO_FILES_URL. The link may need a sign-in, or may not point directly at the zip."
+              exit 1
+            fi
+          fi
+          ls -lh "$ZIP"
+
+          unzip -q "$ZIP" -d "$WORK/unzipped"
+          rm -f "$ZIP"
+
+          # The zip may have any folder layout: find the folder holding sekiro.exe.
+          EXE="$(find "$WORK/unzipped" -type f -name 'sekiro.exe' -print -quit)"
+          if [[ -z "$EXE" ]]; then
+            echo "::error::sekiro.exe was not found in the zip."
+            exit 1
+          fi
+          GAME_DIR="$(dirname "$EXE")"
+          UNPACKED="$(find "$WORK/unzipped" -type f -name 'sekiro.exe.unpacked.exe' -print -quit)"
+          if [[ -z "$UNPACKED" ]]; then
+            echo "::error::sekiro.exe.unpacked.exe was not found in the zip (run Steamless on sekiro.exe)."
+            exit 1
+          fi
+          for f in fmodex64.dll fmod_event64.dll oo2core_6_win64.dll bink2w64.dll; do
+            [[ -f "$GAME_DIR/$f" ]] || { echo "::error::$f is missing next to sekiro.exe in the zip."; exit 1; }
+          done
+
+          echo "SEKIRO_GAME_DIR=$GAME_DIR" >> "$GITHUB_ENV"
+          echo "UNPACKED_EXE=$UNPACKED" >> "$GITHUB_ENV"
+          echo "Game folder: $GAME_DIR"
+          ls -lh "$GAME_DIR"
+
+      - name: Translate and compile the game
+        env:
+          CPU_TARGET: ${{ inputs.cpu_target }}
+          BUNDLE_ID: ${{ inputs.bundle_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export JOBS="$(sysctl -n hw.ncpu)"
+          # build-mac.sh checks every input file against the version the port was made for.
+          ios/mac/build-mac.sh "$SEKIRO_GAME_DIR"
+
+      - name: Remove the game files from the runner
+        if: always()
+        shell: bash
+        run: rm -rf "$RUNNER_TEMP/sekiro-files"
+
+      - name: Upload the unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Sekiro-unsigned-ipa
+          path: ios/build/Sekiro.ipa
+          if-no-files-found: error
+          retention-days: 3
