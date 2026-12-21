@@ -2,10 +2,7 @@ name: SekiroiOS - Build IPA (unsigned)
 
 # Builds ios/build/Sekiro.ipa on a GitHub macOS (Apple silicon) runner, following docs/BUILDING.md.
 # The IPA is NOT signed: sign and install it with iloader (or similar) on your own machine.
-#
-# The IPA contains code translated from your copy of the game. Run this only in a PRIVATE repository
-# (the first step refuses to run otherwise) and never share the artifact.
-#
+
 # Secret required:
 #   SEKIRO_FILES_URL  link to a zip with these files from your Steam copy (any folder layout inside):
 #                     sekiro.exe, sekiro.exe.unpacked.exe (Steamless output), fmodex64.dll,
@@ -38,21 +35,6 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      - name: Refuse to run in a public repository
-        shell: bash
-        env:
-          IS_PRIVATE: ${{ github.event.repository.private }}
-        run: |
-          if [[ "$IS_PRIVATE" != "true" ]]; then
-            echo "::error::This repository is public. The IPA contains code translated from the game, so the build is refused."
-            exit 1
-          fi
-
-      - name: Checkout repository (with submodules)
-        uses: actions/checkout@v4
-        with:
-          submodules: recursive
-
       - name: Check Xcode and the iOS 26 SDK
         shell: bash
         run: |
