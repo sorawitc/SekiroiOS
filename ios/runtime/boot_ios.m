@@ -193,11 +193,15 @@ static int is_game_dir(const char *d) {
     setenv("RT_MODULE_DIR", NSBundle.mainBundle.resourcePath.fileSystemRepresentation, 0);
     setenv("RT_LIST_MODES", "1", 0);   // log the display modes offered to the game (display_ios.c)
     setenv("DXVK_LOG_LEVEL", "warn", 0);   // DXVK's logs (sekiro_d3d11.log, sekiro_dxgi.log in the game folder): warnings and errors
-    // KosmicKrisp's on-disk shader cache (DOOM-Recomp ios/patches/mesa/0002): compiled pipelines kept across launches,
-    // in Library/Caches (the system may clear it when the device runs low on space, never while the app runs)
+    // KosmicKrisp's on-disk shader cache (DOOM-Recomp ios/patches/mesa/0002): compiled pipelines kept across launches.
+    // In Application Support, not Caches: iOS purges Caches under low storage, and a purged cache brings back the
+    // first-time compile hitches. Excluded from iCloud/Finder backup, since it is rebuilt by playing.
     {
-        NSString *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
-        setenv("MESA_SHADER_CACHE_DIR", [caches stringByAppendingPathComponent:@"mesa_shader_cache"].fileSystemRepresentation, 0);
+        NSString *support = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
+        NSURL *cacheURL = [NSURL fileURLWithPath:[support stringByAppendingPathComponent:@"mesa_shader_cache"] isDirectory:YES];
+        [NSFileManager.defaultManager createDirectoryAtURL:cacheURL withIntermediateDirectories:YES attributes:nil error:nil];
+        [cacheURL setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+        setenv("MESA_SHADER_CACHE_DIR", cacheURL.path.fileSystemRepresentation, 0);
     }
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     if (getenv("RT_LOG_FILE")) freopen(log_path(docs).fileSystemRepresentation, "w", stderr);
