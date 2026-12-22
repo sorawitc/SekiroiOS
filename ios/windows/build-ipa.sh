@@ -215,10 +215,20 @@ if stale "$OUT/Sekiro" "${APP_OBJ[@]}" "$OUT/libgame.a" "${MODS[@]}"; then
 fi
 ls -la "$OUT/Sekiro"
 
+say "app icon"
+ICON_SRC=ios/app/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png   # the 1024x1024 image (see BUILDING.md)
+ICON_DIR="$OUT/icon"
+[ -f "$ICON_SRC" ] || echo "  no $ICON_SRC: the app gets no icon"
+if [ -f "$ICON_SRC" ]; then
+  "$PY" -c "import PIL" 2>/dev/null || "$PY" -m pip install --quiet --disable-pip-version-check pillow
+  "$PY" -I ios/windows/make_icons.py "$ICON_SRC" "$ICON_DIR"
+fi
+
 say "package"
 cp -p "$UNPACKED" "$OUT/sekiro.unpacked.exe"   # rt_game.image (src/game.c), loaded from the app bundle
 # DXVK's DLL files are mapped from the bundle at run time ($RT_MODULE_DIR, framework patch 0003)
 EXTRA=(--resource "$OUT/sekiro.unpacked.exe" --resource "$DXVK/d3d11.dll" --resource "$DXVK/dxgi.dll" --framework "$VULKAN_DYLIB")
+if [ -f "$ICON_SRC" ]; then for f in "$ICON_DIR"/*.png; do EXTRA+=(--resource "$f"); done; fi
 "$PY" -I ios/windows/make_ipa.py Sekiro "$OUT/Sekiro" ios/app/Info.plist "$BUNDLE_ID" "$SDK_VERSION" "$OUT/Sekiro.ipa" "${EXTRA[@]}"
 echo
 echo "built $R/$OUT/Sekiro.ipa"

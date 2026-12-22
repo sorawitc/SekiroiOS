@@ -32,6 +32,9 @@ plist.update({
     "LSRequiresIPhoneOS": True,
     "MinimumOSVersion": "26.0",
     "UIDeviceFamily": [1, 2],
+    # the loose icon PNGs make_icons.py writes (no Assets.car from actool on Windows)
+    "CFBundleIcons": {"CFBundlePrimaryIcon": {"CFBundleIconFiles": ["AppIcon60x60"]}},
+    "CFBundleIcons~ipad": {"CFBundlePrimaryIcon": {"CFBundleIconFiles": ["AppIcon60x60", "AppIcon76x76", "AppIcon83.5x83.5"]}},
     "UIRequiredDeviceCapabilities": ["arm64"],
     "UIApplicationSupportsIndirectInputEvents": True,
     "DTPlatformName": "iphoneos",
