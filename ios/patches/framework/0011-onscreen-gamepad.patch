@@ -1,0 +1,41 @@
+--- a/runtime/gamepad.m
++++ b/runtime/gamepad.m
+@@ -4,6 +4,7 @@
+ #import <GameController/GameController.h>
+ #import <CoreHaptics/CoreHaptics.h>
+ #include "rt.h"
++#include "vpad_ios.h"
+ #include <pthread.h>
+ #include <stdatomic.h>
+ 
+@@ -75,6 +76,21 @@ int gamepad_state(int user, uint8_t out[16], int guide) {
+     pthread_once(&once, init);
+     if (change_pending && rt_last_surface_hwnd) device_change();
+     if (user < 0 || user > 3) return 0;
++    // the on-screen pad (ios/runtime/vpad_ios.c) is player 1 while no real pad is connected
++    if (user == 0 && vpad_active() && !pads[0].gc) {
++        uint16_t vb; uint8_t vl, vr; int16_t vax[4];
++        vpad_read(&vb, &vl, &vr, vax);
++        uint8_t vs[12];
++        memcpy(vs, &vb, 2); vs[2] = vl; vs[3] = vr;
++        memcpy(vs + 4, vax, 8);
++        pthread_mutex_lock(&pmu);
++        Pad *vp = &pads[0];
++        if (memcmp(vs, vp->last, sizeof vs)) { memcpy(vp->last, vs, sizeof vs); vp->packet++; }
++        memcpy(out, &vp->packet, 4);
++        memcpy(out + 4, vs, 12);
++        pthread_mutex_unlock(&pmu);
++        return 1;
++    }
+     pthread_mutex_lock(&pmu);
+     Pad *p = &pads[user];
+     GCExtendedGamepad *g = p->gc.extendedGamepad;
+@@ -114,7 +130,7 @@ int gamepad_connected(int user) {
+     if (change_pending && rt_last_surface_hwnd) device_change();
+     if (user < 0 || user > 3) return 0;
+     pthread_mutex_lock(&pmu);
+-    int r = pads[user].gc.extendedGamepad != nil;
++    int r = pads[user].gc.extendedGamepad != nil || (user == 0 && vpad_active());
+     pthread_mutex_unlock(&pmu);
+     return r;
+ }

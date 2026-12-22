@@ -164,6 +164,10 @@ if stale "$OUT/kernel32.c" framework/runtime/kernel32.c ios/patches/framework/00
   tr -d '\r' < ios/patches/framework/0004-environment-dxvk-settings.patch | patch -s "$OUT/kernel32.c.tmp"
   mv "$OUT/kernel32.c.tmp" "$OUT/kernel32.c"
 fi
+# gamepad.c: the on-screen pad (touch controls) as player 1 (ios/runtime/vpad_ios.c)
+tr -d '\r' < framework/runtime/gamepad.m > "$OUT/gamepad.m.tmp"
+tr -d '\r' < ios/patches/framework/0011-onscreen-gamepad.patch | patch -s "$OUT/gamepad.m.tmp"
+mv "$OUT/gamepad.m.tmp" "$OUT/gamepad.m"
 # files.c: every failed CreateFile is logged with its Windows and host paths (a stall is often a missing file)
 tr -d '\r' < framework/runtime/files.c > "$OUT/files.c.tmp"
 tr -d '\r' < ios/patches/framework/0005-log-failed-file-opens.patch | patch -s "$OUT/files.c.tmp"
@@ -180,15 +184,15 @@ tr -d '\r' < ios/patches/framework/0009-guest-thread-qos.patch | patch -s "$OUT/
 keep "$OUT/handles.c"
 
 # the app: iOS layer, the framework runtime (as the DOOM iOS target), the game's own sources
-APP_SRC=(ios/runtime/cocoa_ios.m ios/runtime/boot_ios.m ios/runtime/display_ios.c ios/runtime/vk_ios.c ios/runtime/perf_ios.c
+APP_SRC=(ios/runtime/cocoa_ios.m ios/runtime/boot_ios.m ios/runtime/display_ios.c ios/runtime/vk_ios.c ios/runtime/perf_ios.c ios/runtime/vpad_ios.c
   $(printf 'framework/runtime/%s ' teb.c vulkan.c window.c bcrypt.c input.c xaudio2.c pdh.c \
-    system.c dinput.c sockets.c wasapi.c fiber.c user32.c native.c spvfix.c xreverb.c winhttp.m gamepad.m gpucapture.m)
-  "$OUT/rt.c" "$OUT/steam.c" "$OUT/handles.c" "$OUT/kernel32.c" "$OUT/files.c"
+    system.c dinput.c sockets.c wasapi.c fiber.c user32.c native.c spvfix.c xreverb.c winhttp.m gpucapture.m)
+  "$OUT/gamepad.m" "$OUT/rt.c" "$OUT/steam.c" "$OUT/handles.c" "$OUT/kernel32.c" "$OUT/files.c"
   src/game.c src/sekiro_win32.c src/sekiro_native.c src/sekiro_setjmp.c src/ucrt.c)
 APP_CFLAGS=(-O1 -g0 -w -include ios/runtime/ios_compat.h -DRT_RELAX_FP -DkAudioUnitSubType_DefaultOutput=kAudioUnitSubType_RemoteIO
-  -Iframework/runtime -Iframework/third_party/vulkan/include)
+  -Iframework/runtime -Iframework/third_party/vulkan/include -Iios/runtime)
 say "compile the app"
-HDRS=(framework/runtime/*.h ios/runtime/ios_compat.h ios/runtime/perf_ios.h)
+HDRS=(framework/runtime/*.h ios/runtime/ios_compat.h ios/runtime/perf_ios.h ios/runtime/vpad_ios.h)
 todo=()
 for s in "${APP_SRC[@]}"; do
   b="$(basename "${s%.*}")"
