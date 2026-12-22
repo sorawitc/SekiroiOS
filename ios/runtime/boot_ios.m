@@ -177,7 +177,13 @@ static int is_game_dir(const char *d) {
             fprintf(stderr, "[boot] env %s=%s (%s)\n", k.UTF8String, v.UTF8String, path.lastPathComponent.UTF8String);
         }
     }
-    // <prefix>_METALFX=1: KosmicKrisp scales each frame up to the screen's pixels with MetalFX (DOOM-Recomp
+    // Defaults for the in-game settings (Display menu) on a fresh install. A choice made in the menu is saved per device
+    // and wins over these. The 1440p preset is MEDIUM quality, see graphics.h.
+    [NSUserDefaults.standardUserDefaults registerDefaults:@{
+        @"graphicsPreset": @"1440p",
+        @"touchPad": @YES,
+        @"touchPadLayout": @0,
+    }];    // <prefix>_METALFX=1: KosmicKrisp scales each frame up to the screen's pixels with MetalFX (DOOM-Recomp
     // ios/patches/mesa/0004, which works on framework patch 0002's Metal 3 present)
     {
         const char *fx = rt_game_env("METALFX");
