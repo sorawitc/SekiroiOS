@@ -41,7 +41,6 @@ static int g_vw, g_vh;                          // emulated display mode (0 = na
 static double g_sens = 1.0;                     // look sensitivity multiplier (SENS button), touch and gyro
 static _Atomic int g_iface_orient;               // UIInterfaceOrientation, kept current from the main thread
 static _Atomic int g_gyro_on;                   // gyro aiming (GYRO button)
-static _Atomic int g_touch_pad;                 // touch buttons drive the on-screen pad (1) or keyboard and mouse (0)
 static _Atomic int g_pad_layout;                // 0 Xbox labels, 1 PS4 labels (touch pad only)
 static uint16_t g_pad_held;                     // VPAD_* bits currently held by the touch buttons
 static int g_trig_held;                        // triggers held by the touch buttons: 1 left (L2), 2 right (R2)
@@ -401,64 +400,8 @@ static void attach_mouse(GCMouse *m) {
 }
 
 
-// ---------------- on-screen keys ----------------
-// A row of buttons over the game for the keys menus need without a keyboard (Space to continue, Esc, Enter, arrows).
-static UIView *g_overlay;
 static UILabel *g_hud;
-static void overlay_front(void) { if (g_controls) [g_root.view bringSubviewToFront:g_controls]; if (g_overlay) [g_root.view bringSubviewToFront:g_overlay]; if (g_display) [g_root.view bringSubviewToFront:g_display]; if (g_hud) [g_root.view bringSubviewToFront:g_hud.superview]; }
-static void send_key(int mac, uint16_t ch, int down) {
-    uint64_t hwnd = atomic_load(&g_key_hwnd);
-    if (!hwnd) return;
-    win_key_from_cocoa(hwnd, (uint16_t)mac, down, 0, down && ch ? &ch : NULL, down && ch ? 1 : 0);
-}
-@interface RTKeyButton : UIButton @property int mac; @property uint16_t ch; @end
-@implementation RTKeyButton
-- (void)pressed { send_key(self.mac, self.ch, 1); }
-- (void)released { send_key(self.mac, self.ch, 0); }
-@end
-static void build_overlay(void) {
-    static const struct { const char *label; int mac; uint16_t ch; } keys[] = {
-        {"Esc", 53, 0x1B}, {"Enter", 36, '\r'}, {"Space", 49, ' '}, {"Tab", 48, '\t'},
-        {"\u25C0", 123, 0}, {"\u25B2", 126, 0}, {"\u25BC", 125, 0}, {"\u25B6", 124, 0}, {"Y", 16, 'y'}, {"N", 45, 'n'},
-    };
-    UIView *row = [UIView new];
-    g_overlay = row;
-    row.translatesAutoresizingMaskIntoConstraints = NO;
-    UIStackView *st = [UIStackView new];
-    st.axis = UILayoutConstraintAxisHorizontal; st.spacing = 6; st.translatesAutoresizingMaskIntoConstraints = NO;
-    for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) {
-        RTKeyButton *b = [RTKeyButton buttonWithType:UIButtonTypeSystem];
-        b.mac = keys[i].mac; b.ch = keys[i].ch;
-        [b setTitle:[NSString stringWithUTF8String:keys[i].label] forState:UIControlStateNormal];
-        b.titleLabel.font = [UIFont boldSystemFontOfSize:15];
-        [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-        b.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45];
-        b.layer.cornerRadius = 8; b.layer.borderWidth = 1; b.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.35].CGColor;
-        [b.widthAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
-        [b.heightAnchor constraintEqualToConstant:36].active = YES;
-        [b addTarget:b action:@selector(pressed) forControlEvents:UIControlEventTouchDown];
-        [b addTarget:b action:@selector(released) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
-        [st addArrangedSubview:b];
-    }
-    UIButton *hide = [UIButton buttonWithType:UIButtonTypeSystem];
-    [hide setTitle:@"\u2328" forState:UIControlStateNormal];
-    [hide setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    hide.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45]; hide.layer.cornerRadius = 8;
-    hide.translatesAutoresizingMaskIntoConstraints = NO;
-    [hide.widthAnchor constraintEqualToConstant:44].active = YES; [hide.heightAnchor constraintEqualToConstant:36].active = YES;
-    [hide addAction:[UIAction actionWithHandler:^(UIAction *a) { st.hidden = !st.hidden; }] forControlEvents:UIControlEventTouchUpInside];
-    [g_root.view addSubview:g_overlay];
-    [row addSubview:st]; [row addSubview:hide];
-    UILayoutGuide *g = g_root.view.safeAreaLayoutGuide;
-    [NSLayoutConstraint activateConstraints:@[
-        [row.topAnchor constraintEqualToAnchor:g.topAnchor constant:8], [row.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:8],
-        [row.heightAnchor constraintEqualToConstant:36],
-        [hide.leadingAnchor constraintEqualToAnchor:row.leadingAnchor], [hide.topAnchor constraintEqualToAnchor:row.topAnchor],
-        [st.leadingAnchor constraintEqualToAnchor:hide.trailingAnchor constant:6], [st.topAnchor constraintEqualToAnchor:row.topAnchor],
-        [row.trailingAnchor constraintEqualToAnchor:st.trailingAnchor],
-    ]];
-}
-
+static void overlay_front(void) { if (g_controls) [g_root.view bringSubviewToFront:g_controls]; if (g_display) [g_root.view bringSubviewToFront:g_display]; if (g_hud) [g_root.view bringSubviewToFront:g_hud.superview]; }
 
 // ---------------- touch controls (gameplay) ----------------
 // Left: a stick that holds W/A/S/D. Right: fire, zoom, jump, use, melee, grenade, quick-switch, weapon wheel.
@@ -479,13 +422,9 @@ static void build_overlay(void) {
     return self;
 }
 - (void)setDirs:(int)d {
-    if (atomic_load(&g_touch_pad)) {   // the pad's left stick: full deflection on the pressed sides (up is W)
-        int x = ((d & 8) ? 32767 : 0) - ((d & 2) ? 32767 : 0), y = ((d & 4) ? 32767 : 0) - ((d & 1) ? 32767 : 0);
-        vpad_set_left_stick((int16_t)x, (int16_t)y);
-        _dirs = d; return;
-    }
-    static const int mac[4] = { 13, 0, 1, 2 };   // W A S D
-    for (int i = 0; i < 4; i++) if (((d ^ _dirs) >> i) & 1) send_key(mac[i], 0, (d >> i) & 1);
+    // the pad's left stick: full deflection on the pressed sides (bit0 up, 1 left, 2 down, 3 right)
+    int x = ((d & 8) ? 32767 : 0) - ((d & 2) ? 32767 : 0), y = ((d & 4) ? 32767 : 0) - ((d & 1) ? 32767 : 0);
+    vpad_set_left_stick((int16_t)x, (int16_t)y);
     _dirs = d;
 }
 - (void)update:(UITouch *)t {
@@ -509,7 +448,7 @@ static void build_overlay(void) {
 @end
 
 typedef enum { ACT_KEY, ACT_MOUSE, ACT_WHEEL, ACT_CUSTOM } ActKind;
-@interface RTActionButton : UIButton @property ActKind kind; @property int code, arg; @property uint16_t padMask; @property uint8_t padTrig; @property(copy) NSString *padPSName, *padXboxName, *keyTitle; @property(copy) void (^tap)(RTActionButton *); @end
+@interface RTActionButton : UIButton @property ActKind kind; @property int code, arg; @property uint16_t padMask; @property uint8_t padTrig; @property(copy) NSString *padPSName, *padXboxName; @property(copy) void (^tap)(RTActionButton *); @end
 @implementation RTActionButton
 // Buttons held on the on-screen pad: OR'd together so several can be down at once.
 static void pad_press(uint16_t mask, int down) {
@@ -522,14 +461,12 @@ static void pad_trigger(uint8_t trig, int down) {
 }
 - (void)fire:(int)down {
     uint64_t hwnd = atomic_load(&g_key_hwnd);
-    if (atomic_load(&g_touch_pad) && self.kind != ACT_WHEEL && self.kind != ACT_CUSTOM) {
+    if (self.kind != ACT_WHEEL && self.kind != ACT_CUSTOM) {
         if (self.padMask) pad_press(self.padMask, down);
         if (self.padTrig) pad_trigger(self.padTrig, down);
         self.alpha = down ? 1.0 : 0.75;
         return;
     }
-    if (self.kind == ACT_KEY) send_key(self.code, 0, down);
-    else if (self.kind == ACT_MOUSE) mouse_button(hwnd, self.code, down);
     else if (down) {
         di_mouse_wheel(self.arg);
         win_from_cocoa(hwnd, WM_MOUSEWHEEL, mk_flags() | (uint64_t)(uint16_t)(int16_t)self.arg << 16, pack_pos(atomic_load(&g_cx), atomic_load(&g_cy)));
@@ -602,10 +539,10 @@ static RTActionButton *action(NSString *title, ActKind kind, int code, int arg, 
 @end
 // Button names: the keyboard names, or the pad's names for the chosen layout.
 static void refresh_labels(RTControlsView *v) {
-    BOOL pad = atomic_load(&g_touch_pad) != 0, ps = atomic_load(&g_pad_layout) == 1;
+    BOOL ps = atomic_load(&g_pad_layout) == 1;
     for (RTActionButton *b in v.buttons) {
         if (!b.padPSName) continue;
-        [b setTitle:(pad ? (ps ? b.padPSName : b.padXboxName) : b.keyTitle) forState:UIControlStateNormal];
+        [b setTitle:(ps ? b.padPSName : b.padXboxName) forState:UIControlStateNormal];
     }
 }
 static void build_controls(void) {
@@ -634,7 +571,7 @@ static void build_controls(void) {
         RTActionButton *b = action([NSString stringWithUTF8String:defs[i].t], defs[i].k, defs[i].code, defs[i].arg, defs[i].size);
         b.padMask = defs[i].pad;
         if (defs[i].k == ACT_MOUSE) b.padTrig = defs[i].code == 1 ? 2 : 1;   // FIRE (left button) = R2, ZOOM (right) = L2
-        if (defs[i].ps) { b.padPSName = [NSString stringWithUTF8String:defs[i].ps]; b.padXboxName = [NSString stringWithUTF8String:defs[i].xb]; b.keyTitle = [NSString stringWithUTF8String:defs[i].t]; }
+        if (defs[i].ps) { b.padPSName = [NSString stringWithUTF8String:defs[i].ps]; b.padXboxName = [NSString stringWithUTF8String:defs[i].xb]; }
         b.titleLabel.numberOfLines = 2; b.titleLabel.textAlignment = NSTextAlignmentCenter;
         b.titleLabel.font = [UIFont boldSystemFontOfSize:defs[i].size > 80 ? 20 : 11];
         if (defs[i].k == ACT_CUSTOM) {
@@ -677,12 +614,11 @@ static void refreshControls(void) {
         if (controller.extendedGamepad) connected = YES;
     }
     RTControlsView *controls = (RTControlsView *)g_controls;
-    BOOL hide = connected || !atomic_load(&g_pointer_locked);
-    // the touch pad drives the game only while no real controller is connected (it would fight the real one)
-    BOOL padOn = atomic_load(&g_touch_pad) && !connected;
-    // the game checks for a pad in its menus too, so the pad is reported before gameplay (not only while the pointer is locked)
-    vpad_set_active(padOn);
-    if (!padOn || hide) { vpad_set_buttons(0); vpad_set_left_stick(0, 0); vpad_set_triggers(0, 0); g_pad_held = 0; g_trig_held = 0; }
+    // The touch pad is the only control scheme: shown and reported to the game from the title screen on. A real
+    // controller takes over when one is connected (both would fight over the same player).
+    BOOL hide = connected;
+    vpad_set_active(!connected);
+    if (hide) { vpad_set_buttons(0); vpad_set_left_stick(0, 0); vpad_set_triggers(0, 0); g_pad_held = 0; g_trig_held = 0; }
     refresh_labels(controls);
     if (hide && !controls.hidden) {
         controls.stick.dirs = 0;
@@ -693,26 +629,15 @@ static void refreshControls(void) {
             if (button.tracking && button.kind != ACT_CUSTOM) [button fire:0];
         }
     }
-    if (connected && !g_overlay.hidden) {
-        for (UIView *row in g_overlay.subviews) {
-            for (UIView *key in row.subviews) {
-                if ([key isKindOfClass:RTKeyButton.class] && ((RTKeyButton *)key).tracking)
-                    [(RTKeyButton *)key released];
-            }
-        }
-    }
     controls.hidden = hide;
-    g_overlay.hidden = connected;
     hud_place();
     atomic_store(&g_touch_hidden, hide);
 }
 
-// Touch controls: keyboard and mouse (pad 0), or the on-screen Xbox (layout 0) or PS4 (layout 1) pad. Saved for next launch.
-static void set_touch_mode(int pad, int layout) {
-    atomic_store(&g_touch_pad, pad);
+// Touch controls: the on-screen Xbox (layout 0) or PS4 (layout 1) pad. Saved for next launch.
+static void set_touch_mode(int layout) {
     atomic_store(&g_pad_layout, layout);
     vpad_set_layout(layout);
-    [NSUserDefaults.standardUserDefaults setBool:pad forKey:@"touchPad"];
     [NSUserDefaults.standardUserDefaults setInteger:layout forKey:@"touchPadLayout"];
     refreshControls();
 }
@@ -755,14 +680,12 @@ static void installDisplayMenu(void) {
                 hud_update();
             }];
             counter.state = off ? UIMenuElementStateOff : UIMenuElementStateOn;
-            int pad = atomic_load(&g_touch_pad), layout = atomic_load(&g_pad_layout);
-            UIAction *keys = [UIAction actionWithTitle:@"Keyboard and mouse" image:nil identifier:nil handler:^(UIAction *sender) { set_touch_mode(0, 0); }];
-            keys.state = pad ? UIMenuElementStateOff : UIMenuElementStateOn;
-            UIAction *xbox = [UIAction actionWithTitle:@"Xbox pad" image:nil identifier:nil handler:^(UIAction *sender) { set_touch_mode(1, 0); }];
-            xbox.state = (pad && layout == 0) ? UIMenuElementStateOn : UIMenuElementStateOff;
-            UIAction *ps4 = [UIAction actionWithTitle:@"PS4 pad" image:nil identifier:nil handler:^(UIAction *sender) { set_touch_mode(1, 1); }];
-            ps4.state = (pad && layout == 1) ? UIMenuElementStateOn : UIMenuElementStateOff;
-            UIMenu *touch = [UIMenu menuWithTitle:@"Touch controls" image:nil identifier:nil options:0 children:@[keys, xbox, ps4]];
+            int layout = atomic_load(&g_pad_layout);
+            UIAction *xbox = [UIAction actionWithTitle:@"Xbox pad" image:nil identifier:nil handler:^(UIAction *sender) { set_touch_mode(0); }];
+            xbox.state = layout == 0 ? UIMenuElementStateOn : UIMenuElementStateOff;
+            UIAction *ps4 = [UIAction actionWithTitle:@"PS4 pad" image:nil identifier:nil handler:^(UIAction *sender) { set_touch_mode(1); }];
+            ps4.state = layout == 1 ? UIMenuElementStateOn : UIMenuElementStateOff;
+            UIMenu *touch = [UIMenu menuWithTitle:@"Touch controls" image:nil identifier:nil options:0 children:@[xbox, ps4]];
             completion(@[stretch, graphics, counter, touch]);
         }]
     ]];
@@ -777,11 +700,11 @@ static void installDisplayMenu(void) {
 }
 
 // ---------------- performance counter ----------------
-// Top left, updated every second: frame rate, CPU, GPU, memory and heat. Below the row of keys while that is shown.
+// Top left, updated every second: frame rate, CPU, GPU, memory and heat.
 // iOS gives apps no temperature, only four levels (NSProcessInfo.thermalState).
 static UILabel *g_hud;
 static NSLayoutConstraint *g_hud_top;
-static void hud_place(void) { g_hud_top.constant = g_overlay.hidden ? 8 : 52; }
+static void hud_place(void) { g_hud_top.constant = 8; }
 static void hud_update(void) {
     struct rt_perf p; rt_perf_sample(&p);   // also while hidden: each sample covers the time since the last one
     if (g_hud.hidden) return;
@@ -873,9 +796,8 @@ static void request_high_refresh(void) {
 void gamepad_start(void);
 void cocoa_ios_start(void) {
     cocoa_ios_screen_init();
-    build_overlay();
     request_high_refresh();
-    { NSUserDefaults *d = NSUserDefaults.standardUserDefaults; if ([d objectForKey:@"sens"]) g_sens = [d doubleForKey:@"sens"]; atomic_store(&g_gyro_on, [d boolForKey:@"gyro"]); atomic_store(&g_touch_pad, [d boolForKey:@"touchPad"]); atomic_store(&g_pad_layout, (int)[d integerForKey:@"touchPadLayout"]); vpad_set_layout(atomic_load(&g_pad_layout)); }
+    { NSUserDefaults *d = NSUserDefaults.standardUserDefaults; if ([d objectForKey:@"sens"]) g_sens = [d doubleForKey:@"sens"]; atomic_store(&g_gyro_on, [d boolForKey:@"gyro"]); atomic_store(&g_pad_layout, (int)[d integerForKey:@"touchPadLayout"]); vpad_set_layout(atomic_load(&g_pad_layout)); }
     build_controls();
     installDisplayMenu();
     refreshControls();
