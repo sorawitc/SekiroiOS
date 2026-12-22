@@ -680,7 +680,8 @@ static void refreshControls(void) {
     BOOL hide = connected || !atomic_load(&g_pointer_locked);
     // the touch pad drives the game only while no real controller is connected (it would fight the real one)
     BOOL padOn = atomic_load(&g_touch_pad) && !connected;
-    vpad_set_active(padOn && !hide);
+    // the game checks for a pad in its menus too, so the pad is reported before gameplay (not only while the pointer is locked)
+    vpad_set_active(padOn);
     if (!padOn || hide) { vpad_set_buttons(0); vpad_set_left_stick(0, 0); vpad_set_triggers(0, 0); g_pad_held = 0; g_trig_held = 0; }
     refresh_labels(controls);
     if (hide && !controls.hidden) {
@@ -734,12 +735,19 @@ static void installDisplayMenu(void) {
                 relayout_all();
             }];
             stretch.state = fit ? UIMenuElementStateOff : UIMenuElementStateOn;
-            BOOL original = [prefs boolForKey:@"useOriginalGraphics"];
-            UIAction *speed = [UIAction actionWithTitle:@"Performance · 720p Low" image:nil identifier:nil handler:^(UIAction *sender) {
-                [prefs setBool:!original forKey:@"useOriginalGraphics"];
-            }];
-            speed.state = original ? UIMenuElementStateOff : UIMenuElementStateOn;
-            speed.subtitle = @"Restart to apply or restore previous graphics";
+            NSString *preset = [prefs stringForKey:@"graphicsPreset"] ?: ([prefs boolForKey:@"useOriginalGraphics"] ? @"original" : @"720p");
+            NSMutableArray<UIAction *> *presets = [NSMutableArray array];
+            NSArray<NSArray<NSString *> *> *choices = @[ @[@"720p", @"Performance - 720p Low"], @[@"1440p", @"Quality - 1440p Medium"], @[@"original", @"Game settings (original)"] ];
+            for (NSArray<NSString *> *c in choices) {
+                UIAction *a = [UIAction actionWithTitle:c[1] image:nil identifier:nil handler:^(UIAction *sender) {
+                    [prefs setObject:c[0] forKey:@"graphicsPreset"];
+                    [prefs setBool:[c[0] isEqualToString:@"original"] forKey:@"useOriginalGraphics"];
+                }];
+                a.state = [preset isEqualToString:c[0]] ? UIMenuElementStateOn : UIMenuElementStateOff;
+                a.subtitle = @"Restart to apply";
+                [presets addObject:a];
+            }
+            UIMenu *graphics = [UIMenu menuWithTitle:@"Graphics preset" image:nil identifier:nil options:0 children:presets];
             BOOL off = [prefs boolForKey:@"hideCounter"];
             UIAction *counter = [UIAction actionWithTitle:@"Performance counter" image:nil identifier:nil handler:^(UIAction *sender) {
                 [prefs setBool:!off forKey:@"hideCounter"];
@@ -755,7 +763,7 @@ static void installDisplayMenu(void) {
             UIAction *ps4 = [UIAction actionWithTitle:@"PS4 pad" image:nil identifier:nil handler:^(UIAction *sender) { set_touch_mode(1, 1); }];
             ps4.state = (pad && layout == 1) ? UIMenuElementStateOn : UIMenuElementStateOff;
             UIMenu *touch = [UIMenu menuWithTitle:@"Touch controls" image:nil identifier:nil options:0 children:@[keys, xbox, ps4]];
-            completion(@[stretch, speed, counter, touch]);
+            completion(@[stretch, graphics, counter, touch]);
         }]
     ]];
     [g_root.view addSubview:g_display];
